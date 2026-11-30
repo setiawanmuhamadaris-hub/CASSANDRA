@@ -28,8 +28,11 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 
+from continual_learning.dataset_builder import DatasetBuilder
+from continual_learning.experience_store import ExperienceStore, ExperienceStoreError
+from continual_learning.feedback_collector import FeedbackCollector
 from core.inference import (
     InferenceCancelledError,
     InferenceEngine,
@@ -45,6 +48,7 @@ from core.model_loader import (
     reset_shared_model_loader,
 )
 from desktop.ui.chat_panel import ChatPanel
+from desktop.ui.feedback_dialog import CorrectionDialog, ExperienceReviewDialog
 from desktop.ui.floating_widget import FloatingWidget, WindowMode
 
 logger = logging.getLogger("cassandra.desktop")
@@ -374,6 +378,126 @@ class ChatSessionController(QObject):
                 logger.warning("Error unloading model on shutdown: %s", exc)
 
 
+class FeedbackUIController(QObject):
+    """Connects explicit ChatPanel feedback actions to SQLite & local JSONL export."""
+
+    def __init__(
+        self,
+        chat_panel: ChatPanel,
+        collector: FeedbackCollector,
+        builder: DatasetBuilder,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._chat_panel = chat_panel
+        self._collector = collector
+        self._builder = builder
+
+        self._chat_panel.helpful_feedback_requested.connect(self.on_helpful)
+        self._chat_panel.not_helpful_feedback_requested.connect(self.on_not_helpful)
+        self._chat_panel.correction_feedback_requested.connect(self.on_correction)
+        self._chat_panel.save_learning_example_requested.connect(
+            self.on_save_learning_example
+        )
+        self._chat_panel.review_feedback_requested.connect(self.open_review_dialog)
+
+    @Slot(str, str, str)
+    def on_helpful(
+        self, turn_id: str, user_message: str, assistant_response: str
+    ) -> None:
+        try:
+            self._collector.record_helpful(user_message, assistant_response)
+            self._chat_panel.set_turn_feedback_badge(
+                turn_id, "Tersimpan lokal: Membantu (belum disetujui untuk latihan)"
+            )
+        except ExperienceStoreError as exc:
+            self._chat_panel.set_error(str(exc))
+
+    @Slot(str, str, str)
+    def on_not_helpful(
+        self, turn_id: str, user_message: str, assistant_response: str
+    ) -> None:
+        try:
+            self._collector.record_not_helpful(user_message, assistant_response)
+            self._chat_panel.set_turn_feedback_badge(
+                turn_id,
+                "Tersimpan lokal: Kurang membantu (tidak otomatis menjadi target SFT)",
+            )
+        except ExperienceStoreError as exc:
+            self._chat_panel.set_error(str(exc))
+
+    @Slot(str, str, str)
+    def on_correction(
+        self, turn_id: str, user_message: str, assistant_response: str
+    ) -> None:
+        dialog = CorrectionDialog(
+            user_message=user_message,
+            assistant_response=assistant_response,
+            mode="correction",
+            parent=self._chat_panel,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            approved = dialog.explicit_consent_and_approved
+            self._collector.record_correction(
+                user_message=user_message,
+                assistant_response=assistant_response,
+                preferred_response=dialog.preferred_response,
+                preference_category=dialog.preference_category,
+                explicit_training_consent=approved,
+                approve_for_training=approved,
+            )
+            badge = (
+                "Koreksi tersimpan & disetujui untuk tinjauan ekspor"
+                if approved
+                else "Koreksi tersimpan lokal (belum disetujui untuk latihan)"
+            )
+            self._chat_panel.set_turn_feedback_badge(turn_id, badge)
+        except ExperienceStoreError as exc:
+            self._chat_panel.set_error(str(exc))
+
+    @Slot(str, str, str)
+    def on_save_learning_example(
+        self, turn_id: str, user_message: str, assistant_response: str
+    ) -> None:
+        dialog = CorrectionDialog(
+            user_message=user_message,
+            assistant_response=assistant_response,
+            mode="learning_example",
+            parent=self._chat_panel,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            approved = dialog.explicit_consent_and_approved
+            self._collector.save_learning_example(
+                user_message=user_message,
+                assistant_response=assistant_response,
+                preferred_response=dialog.preferred_response,
+                preference_category=dialog.preference_category,
+                explicit_training_consent=approved,
+                approve_for_training=approved,
+            )
+            badge = (
+                "Disimpan sebagai contoh belajar (siap ditinjau sebelum ekspor)"
+                if approved
+                else "Disimpan lokal sebagai draf contoh belajar"
+            )
+            self._chat_panel.set_turn_feedback_badge(turn_id, badge)
+        except ExperienceStoreError as exc:
+            self._chat_panel.set_error(str(exc))
+
+    @Slot()
+    def open_review_dialog(self) -> None:
+        dialog = ExperienceReviewDialog(
+            collector=self._collector,
+            builder=self._builder,
+            parent=self._chat_panel,
+        )
+        dialog.exec()
+
+
 def configure_logging(verbose: bool = False) -> None:
     """Configure concise structured application logging."""
     level = logging.DEBUG if verbose else logging.INFO
@@ -446,6 +570,7 @@ def create_tray_icon(
     widget: FloatingWidget,
     icon: QIcon,
     controller: Optional[ChatSessionController] = None,
+    feedback_controller: Optional[FeedbackUIController] = None,
 ) -> Optional[QSystemTrayIcon]:
     """Create and wire Windows system tray controls if tray is available."""
     if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -480,6 +605,12 @@ def create_tray_icon(
         unload_action = QAction("Lepas Model (Bebaskan VRAM)", menu)
         unload_action.triggered.connect(controller.request_unload)
         menu.addAction(unload_action)
+
+    if feedback_controller is not None:
+        menu.addSeparator()
+        review_action = QAction("Tinjau & Ekspor Feedback", menu)
+        review_action.triggered.connect(feedback_controller.open_review_dialog)
+        menu.addAction(review_action)
 
     menu.addSeparator()
 
@@ -578,17 +709,41 @@ def main(argv: Optional[list[str]] = None) -> int:
         parent=widget,
     )
 
+    # Local-first explicit feedback store & exporter (never auto-persists chats)
+    data_dir = PROJECT_ROOT / str(config.get("paths", {}).get("data_dir", "data"))
+    feedback_dir = PROJECT_ROOT / str(
+        config.get("paths", {}).get("feedback_dir", "data/feedback")
+    )
+    experience_store = ExperienceStore(db_path=data_dir / "cassandra.db")
+    feedback_collector = FeedbackCollector(store=experience_store)
+    dataset_builder = DatasetBuilder(
+        store=experience_store,
+        default_export_dir=feedback_dir / "exports",
+    )
+    feedback_controller = FeedbackUIController(
+        chat_panel=widget.chat_panel,
+        collector=feedback_collector,
+        builder=dataset_builder,
+        parent=widget,
+    )
+
     tray: Optional[QSystemTrayIcon] = None
     if not args.no_tray:
         tray = create_tray_icon(
-            app=app, widget=widget, icon=icon, controller=controller
+            app=app,
+            widget=widget,
+            icon=icon,
+            controller=controller,
+            feedback_controller=feedback_controller,
         )
 
     smoke_exit_code = [0]
 
     def _shutdown() -> None:
-        controller.shutdown(timeout_ms=8000, unload_model=True)
-        reset_shared_model_loader()
+        should_unload = model_loader.is_loaded
+        controller.shutdown(timeout_ms=8000, unload_model=should_unload)
+        if should_unload:
+            reset_shared_model_loader()
         if tray is not None:
             tray.hide()
         app.quit()

@@ -22,8 +22,13 @@ data/evaluations/*
 !data/evaluations/milestone*_baseline_*.md
 !data/evaluations/milestone*_baseline_*.json
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
+data/cassandra.db*
+data/feedback/exports/
 
 # Large local model weights & adapter checkpoints
 models/base/*

@@ -11,6 +11,7 @@ Provides the minimalist dark-mode conversational interface with:
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Any, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -79,6 +80,11 @@ class ChatPanel(QWidget):
     """Dark-mode conversational chat panel for CASSANDRA."""
 
     message_submitted = Signal(str, list)
+    helpful_feedback_requested = Signal(str, str, str)
+    not_helpful_feedback_requested = Signal(str, str, str)
+    correction_feedback_requested = Signal(str, str, str)
+    save_learning_example_requested = Signal(str, str, str)
+    review_feedback_requested = Signal()
 
     def __init__(
         self,
@@ -99,6 +105,9 @@ class ChatPanel(QWidget):
         self._status_text: str = DEFAULT_IDLE_STATUS_ID
         self._message_count: int = 0
         self._history: list[dict[str, str]] = []
+        self._assistant_turn_ids: list[str] = []
+        self._turn_feedback_badges: dict[str, QLabel] = {}
+        self._turn_feedback_buttons: dict[str, dict[str, QPushButton]] = {}
 
         self.setObjectName("chatPanel")
         self._build_ui()
@@ -270,16 +279,27 @@ class ChatPanel(QWidget):
 
         root_layout.addWidget(composer_frame)
 
-        # Minimal footer metadata
+        # Minimal footer metadata & explicit feedback review trigger
         footer_row = QHBoxLayout()
         footer_row.setContentsMargins(2, 0, 2, 0)
+        footer_row.setSpacing(6)
         self._footer_meta = QLabel(
-            "Lokal · Qwen3-0.6B (FP16) · Enter kirim, Shift+Enter baris baru",
+            "Lokal · Qwen3-0.6B (FP16)",
             self,
         )
         self._footer_meta.setObjectName("footerMeta")
-        footer_row.addWidget(self._footer_meta)
-        footer_row.addStretch(1)
+        footer_row.addWidget(self._footer_meta, 1)
+
+        self._review_feedback_button = QPushButton("Feedback & Ekspor", self)
+        self._review_feedback_button.setObjectName("footerActionButton")
+        self._review_feedback_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._review_feedback_button.setToolTip(
+            "Tinjau feedback tersimpan, preferensi eksplisit, dan ekspor JSONL lokal"
+        )
+        self._review_feedback_button.clicked.connect(
+            self.review_feedback_requested.emit
+        )
+        footer_row.addWidget(self._review_feedback_button)
         root_layout.addLayout(footer_row)
 
     def _apply_styles(self) -> None:
@@ -443,6 +463,36 @@ class ChatPanel(QWidget):
                 color: #64748B;
                 font-size: 10px;
             }
+            QPushButton#footerActionButton {
+                background-color: rgba(30, 41, 59, 0.72);
+                color: #7DD3FC;
+                border: 1px solid rgba(56, 189, 248, 0.30);
+                border-radius: 6px;
+                padding: 2px 8px;
+                font-size: 10px;
+                font-weight: 500;
+            }
+            QPushButton#footerActionButton:hover {
+                background-color: rgba(14, 165, 233, 0.25);
+            }
+            QPushButton#feedbackActionButton {
+                background-color: rgba(15, 23, 42, 0.65);
+                color: #94A3B8;
+                border: 1px solid rgba(71, 85, 105, 0.42);
+                border-radius: 6px;
+                padding: 2px 7px;
+                font-size: 10px;
+            }
+            QPushButton#feedbackActionButton:hover {
+                background-color: rgba(56, 189, 248, 0.18);
+                color: #E0F2FE;
+                border: 1px solid rgba(56, 189, 248, 0.42);
+            }
+            QLabel#feedbackBadge {
+                color: #34D399;
+                font-size: 10px;
+                font-weight: 500;
+            }
             """
         )
 
@@ -517,13 +567,43 @@ class ChatPanel(QWidget):
         if scrollbar is not None:
             scrollbar.setValue(scrollbar.maximum())
 
+    @property
+    def assistant_turn_ids(self) -> list[str]:
+        """Return ordered turn IDs of rendered assistant bubbles with feedback controls."""
+        return list(self._assistant_turn_ids)
+
+    def get_turn_feedback_buttons(self, turn_id: str) -> dict[str, QPushButton]:
+        """Return the feedback buttons bound to a specific assistant bubble."""
+        return dict(self._turn_feedback_buttons.get(turn_id, {}))
+
+    def get_turn_feedback_badge_text(self, turn_id: str) -> str:
+        """Return the feedback badge text shown on a specific assistant bubble."""
+        lbl = self._turn_feedback_badges.get(turn_id)
+        return lbl.text() if lbl is not None else ""
+
+    def set_turn_feedback_badge(self, turn_id: str, text: str) -> None:
+        """Display an inline feedback status note on a specific assistant bubble."""
+        lbl = self._turn_feedback_badges.get(turn_id)
+        if lbl is not None:
+            lbl.setText(text)
+            lbl.setVisible(bool(text.strip()))
+
+    def _latest_user_message(self) -> str:
+        for entry in reversed(self._history):
+            if entry.get("role") == "user":
+                return str(entry.get("content", "")).strip()
+        return ""
+
     def _append_bubble(
         self,
         sender: str,
         text: str,
         is_user: bool,
         meta_text: Optional[str] = None,
-    ) -> None:
+        *,
+        paired_user_message: Optional[str] = None,
+        show_feedback_controls: bool = False,
+    ) -> Optional[str]:
         row_widget = QWidget(self._messages_container)
         row_layout = QHBoxLayout(row_widget)
         row_layout.setContentsMargins(0, 0, 0, 0)
@@ -556,6 +636,95 @@ class ChatPanel(QWidget):
             meta_label.setObjectName("messageMeta")
             card_layout.addWidget(meta_label)
 
+        turn_id: Optional[str] = None
+        if not is_user and show_feedback_controls:
+            turn_id = str(uuid.uuid4())
+            bound_user_msg = (
+                paired_user_message.strip()
+                if paired_user_message is not None and paired_user_message.strip()
+                else self._latest_user_message()
+            )
+            bound_asst_msg = text
+
+            fb_row_1 = QHBoxLayout()
+            fb_row_1.setContentsMargins(0, 4, 0, 0)
+            fb_row_1.setSpacing(4)
+
+            btn_helpful = QPushButton("Membantu", card)
+            btn_helpful.setObjectName("feedbackActionButton")
+            btn_helpful.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_helpful.setToolTip(
+                "Simpan penilaian positif secara lokal (tidak langsung diekspor)"
+            )
+            btn_helpful.clicked.connect(
+                lambda _checked=False, tid=turn_id, u=bound_user_msg, a=bound_asst_msg: (
+                    self.helpful_feedback_requested.emit(tid, u, a)
+                )
+            )
+            fb_row_1.addWidget(btn_helpful)
+
+            btn_not_helpful = QPushButton("Kurang membantu", card)
+            btn_not_helpful.setObjectName("feedbackActionButton")
+            btn_not_helpful.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_not_helpful.setToolTip(
+                "Catat penilaian negatif lokal (tidak menjadi target SFT otomatis)"
+            )
+            btn_not_helpful.clicked.connect(
+                lambda _checked=False, tid=turn_id, u=bound_user_msg, a=bound_asst_msg: (
+                    self.not_helpful_feedback_requested.emit(tid, u, a)
+                )
+            )
+            fb_row_1.addWidget(btn_not_helpful)
+            fb_row_1.addStretch(1)
+            card_layout.addLayout(fb_row_1)
+
+            fb_row_2 = QHBoxLayout()
+            fb_row_2.setContentsMargins(0, 0, 0, 0)
+            fb_row_2.setSpacing(4)
+
+            btn_correct = QPushButton("Koreksi", card)
+            btn_correct.setObjectName("feedbackActionButton")
+            btn_correct.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_correct.setToolTip(
+                "Tulis jawaban pengganti yang kamu harapkan (tersimpan lokal)"
+            )
+            btn_correct.clicked.connect(
+                lambda _checked=False, tid=turn_id, u=bound_user_msg, a=bound_asst_msg: (
+                    self.correction_feedback_requested.emit(tid, u, a)
+                )
+            )
+            fb_row_2.addWidget(btn_correct)
+
+            btn_save = QPushButton("Simpan contoh belajar", card)
+            btn_save.setObjectName("feedbackActionButton")
+            btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_save.setToolTip(
+                "Tandai interaksi ini sebagai kandidat contoh pelatihan (wajib tinjau & izin)"
+            )
+            btn_save.clicked.connect(
+                lambda _checked=False, tid=turn_id, u=bound_user_msg, a=bound_asst_msg: (
+                    self.save_learning_example_requested.emit(tid, u, a)
+                )
+            )
+            fb_row_2.addWidget(btn_save)
+            fb_row_2.addStretch(1)
+            card_layout.addLayout(fb_row_2)
+
+            badge = QLabel("", card)
+            badge.setObjectName("feedbackBadge")
+            badge.setWordWrap(True)
+            badge.setVisible(False)
+            card_layout.addWidget(badge)
+
+            self._assistant_turn_ids.append(turn_id)
+            self._turn_feedback_badges[turn_id] = badge
+            self._turn_feedback_buttons[turn_id] = {
+                "helpful": btn_helpful,
+                "not_helpful": btn_not_helpful,
+                "correct": btn_correct,
+                "save_learning_example": btn_save,
+            }
+
         if is_user:
             row_layout.addSpacing(34)
             row_layout.addWidget(card, 1)
@@ -569,6 +738,7 @@ class ChatPanel(QWidget):
 
         # Scroll smoothly after layout geometry updates
         QTimer.singleShot(0, self._scroll_to_bottom)
+        return turn_id
 
     def add_message(self, sender: str, text: str) -> None:
         """Append a styled message bubble (preserves Milestone 1 public API)."""
@@ -580,12 +750,26 @@ class ChatPanel(QWidget):
         self._append_bubble(sender="Kamu", text=text, is_user=True)
 
     def add_assistant_message(
-        self, text: str, meta_text: Optional[str] = None
-    ) -> None:
-        """Append an assistant bubble and record the reply in local history."""
+        self,
+        text: str,
+        meta_text: Optional[str] = None,
+        *,
+        user_message: Optional[str] = None,
+    ) -> Optional[str]:
+        """Append an assistant bubble with explicit feedback controls."""
+        paired_user = (
+            user_message.strip()
+            if user_message is not None and user_message.strip()
+            else self._latest_user_message()
+        )
         self._history.append({"role": "assistant", "content": text})
-        self._append_bubble(
-            sender="CASSANDRA", text=text, is_user=False, meta_text=meta_text
+        return self._append_bubble(
+            sender="CASSANDRA",
+            text=text,
+            is_user=False,
+            meta_text=meta_text,
+            paired_user_message=paired_user,
+            show_feedback_controls=True,
         )
 
     def rollback_last_unanswered_user_turn(self) -> None:
