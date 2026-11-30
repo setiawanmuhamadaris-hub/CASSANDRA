@@ -1,0 +1,1 @@
+"""CASSANDRA desktop application package."""

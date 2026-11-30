@@ -1,0 +1,625 @@
+"""Expanded Indonesian chat panel for CASSANDRA (Milestone 2).
+
+Provides the minimalist dark-mode conversational interface with:
+- Multiline composer (Enter to send, Shift+Enter for newline)
+- Distinct user and assistant message bubbles with auto-scroll
+- Non-blocking loading/status indicator and dismissible error banner
+- Non-clinical boundary notice and Indonesian welcome message
+- Full backwards compatibility with Milestone 1 state APIs
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Optional
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_WELCOME_MESSAGE_ID = (
+    "Halo, aku CASSANDRA. Kamu bisa menuliskan apa yang sedang kamu pikirkan "
+    "atau rasakan. Aku di sini untuk menemanimu berefleksi."
+)
+DEFAULT_NON_CLINICAL_NOTICE_ID = (
+    "Pendamping refleksi diri & kesejahteraan non-klinis — "
+    "bukan layanan diagnosis atau terapi medis."
+)
+DEFAULT_IDLE_STATUS_ID = "Siap · Model belum dimuat (lazy)"
+
+
+class _ChatInput(QPlainTextEdit):
+    """Multiline chat input supporting Enter-to-send and Shift+Enter newline."""
+
+    submit_requested = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("composerInput")
+        self.setPlaceholderText("Ceritakan apa yang sedang kamu pikirkan...")
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setMinimumHeight(36)
+        self.setMaximumHeight(84)
+        self.setFixedHeight(40)
+        self.textChanged.connect(self._adjust_height)
+
+    def _adjust_height(self) -> None:
+        doc_height = int(self.document().size().height())
+        # Approximate line height ~20px plus padding
+        desired = max(40, min(84, doc_height * 20 + 16))
+        self.setFixedHeight(desired)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            modifiers = event.modifiers()
+            if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                super().keyPressEvent(event)
+                return
+            event.accept()
+            self.submit_requested.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class ChatPanel(QWidget):
+    """Dark-mode conversational chat panel for CASSANDRA."""
+
+    message_submitted = Signal(str, list)
+
+    def __init__(
+        self,
+        tagline: str = "Your Personal AI Wellness Companion.",
+        non_clinical_notice: str = DEFAULT_NON_CLINICAL_NOTICE_ID,
+        welcome_message: str = DEFAULT_WELCOME_MESSAGE_ID,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tagline = tagline
+        self._non_clinical_notice = non_clinical_notice
+        self._welcome_message = welcome_message
+
+        self._is_loading: bool = False
+        self._model_loaded: bool = False
+        self._error_message: Optional[str] = None
+        self._idle_status_text: str = DEFAULT_IDLE_STATUS_ID
+        self._status_text: str = DEFAULT_IDLE_STATUS_ID
+        self._message_count: int = 0
+        self._history: list[dict[str, str]] = []
+
+        self.setObjectName("chatPanel")
+        self._build_ui()
+        self._apply_styles()
+
+    @property
+    def is_loading(self) -> bool:
+        """Return whether the panel is currently displaying a loading/busy state."""
+        return self._is_loading
+
+    @property
+    def error_message(self) -> Optional[str]:
+        """Return the active error banner text, or None if no error is shown."""
+        return self._error_message
+
+    @property
+    def status_text(self) -> str:
+        """Return the current status bar text."""
+        return self._status_text
+
+    @property
+    def message_count(self) -> int:
+        """Return the number of rendered conversation bubbles (excluding welcome card)."""
+        return self._message_count
+
+    @property
+    def input_enabled(self) -> bool:
+        """Return True when the composer input and send button are active."""
+        return self._input_field.isEnabled() and self._send_button.isEnabled()
+
+    def get_history(self) -> list[dict[str, str]]:
+        """Return a shallow copy of the local in-memory chat history."""
+        return [dict(item) for item in self._history]
+
+    def _build_ui(self) -> None:
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(14, 10, 14, 12)
+        root_layout.setSpacing(9)
+
+        # Non-clinical boundary banner (kept separate from user preferences)
+        notice_frame = QFrame(self)
+        notice_frame.setObjectName("noticeBanner")
+        notice_layout = QHBoxLayout(notice_frame)
+        notice_layout.setContentsMargins(10, 6, 10, 6)
+        notice_label = QLabel(self._non_clinical_notice, notice_frame)
+        notice_label.setObjectName("noticeLabel")
+        notice_label.setWordWrap(True)
+        notice_layout.addWidget(notice_label)
+        root_layout.addWidget(notice_frame)
+
+        # Status & loading row
+        status_row = QFrame(self)
+        status_row.setObjectName("statusBar")
+        status_layout = QVBoxLayout(status_row)
+        status_layout.setContentsMargins(10, 6, 10, 6)
+        status_layout.setSpacing(5)
+
+        status_header = QHBoxLayout()
+        status_header.setContentsMargins(0, 0, 0, 0)
+        status_header.setSpacing(8)
+
+        self._status_dot = QLabel(status_row)
+        self._status_dot.setObjectName("statusDot")
+        self._status_dot.setFixedSize(8, 8)
+        status_header.addWidget(self._status_dot)
+
+        self._status_label = QLabel(self._status_text, status_row)
+        self._status_label.setObjectName("statusLabel")
+        status_header.addWidget(self._status_label, 1)
+
+        status_layout.addLayout(status_header)
+
+        self._loading_bar = QProgressBar(status_row)
+        self._loading_bar.setObjectName("loadingBar")
+        self._loading_bar.setRange(0, 0)  # indeterminate
+        self._loading_bar.setTextVisible(False)
+        self._loading_bar.setFixedHeight(3)
+        self._loading_bar.setVisible(False)
+        status_layout.addWidget(self._loading_bar)
+
+        root_layout.addWidget(status_row)
+
+        # Error banner (hidden by default)
+        self._error_frame = QFrame(self)
+        self._error_frame.setObjectName("errorBanner")
+        self._error_frame.setVisible(False)
+        error_layout = QHBoxLayout(self._error_frame)
+        error_layout.setContentsMargins(10, 8, 8, 8)
+        error_layout.setSpacing(8)
+
+        self._error_label = QLabel("", self._error_frame)
+        self._error_label.setObjectName("errorLabel")
+        self._error_label.setWordWrap(True)
+        error_layout.addWidget(self._error_label, 1)
+
+        self._error_dismiss_btn = QPushButton("Tutup", self._error_frame)
+        self._error_dismiss_btn.setObjectName("errorDismissButton")
+        self._error_dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._error_dismiss_btn.clicked.connect(lambda: self.set_error(None))
+        error_layout.addWidget(self._error_dismiss_btn)
+
+        root_layout.addWidget(self._error_frame)
+
+        # Scrollable conversation viewport
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setObjectName("messageScrollArea")
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
+        self._messages_container = QWidget()
+        self._messages_container.setObjectName("messagesContainer")
+        self._messages_layout = QVBoxLayout(self._messages_container)
+        self._messages_layout.setContentsMargins(2, 4, 2, 4)
+        self._messages_layout.setSpacing(9)
+
+        # Indonesian welcome card
+        welcome_card = QFrame(self._messages_container)
+        welcome_card.setObjectName("welcomeCard")
+        welcome_layout = QVBoxLayout(welcome_card)
+        welcome_layout.setContentsMargins(13, 12, 13, 12)
+        welcome_layout.setSpacing(5)
+
+        welcome_title = QLabel("CASSANDRA", welcome_card)
+        welcome_title.setObjectName("welcomeTitle")
+        welcome_layout.addWidget(welcome_title)
+
+        welcome_tagline = QLabel(self._tagline, welcome_card)
+        welcome_tagline.setObjectName("welcomeTagline")
+        welcome_tagline.setWordWrap(True)
+        welcome_layout.addWidget(welcome_tagline)
+
+        welcome_body = QLabel(self._welcome_message, welcome_card)
+        welcome_body.setObjectName("welcomeBody")
+        welcome_body.setWordWrap(True)
+        welcome_layout.addWidget(welcome_body)
+
+        self._messages_layout.addWidget(welcome_card)
+        self._messages_layout.addStretch(1)
+
+        self._scroll_area.setWidget(self._messages_container)
+        root_layout.addWidget(self._scroll_area, 1)
+
+        # Active local chat composer (Enter = send, Shift+Enter = newline)
+        composer_frame = QFrame(self)
+        composer_frame.setObjectName("composerFrame")
+        composer_layout = QHBoxLayout(composer_frame)
+        composer_layout.setContentsMargins(8, 6, 8, 6)
+        composer_layout.setSpacing(8)
+
+        self._input_field = _ChatInput(composer_frame)
+        self._input_field.setToolTip("Enter untuk kirim · Shift+Enter untuk baris baru")
+        self._input_field.submit_requested.connect(self.submit_current_input)
+        composer_layout.addWidget(self._input_field, 1)
+
+        self._send_button = QPushButton("Kirim", composer_frame)
+        self._send_button.setObjectName("sendButton")
+        self._send_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._send_button.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
+        )
+        self._send_button.setToolTip("Kirim pesan (Enter)")
+        self._send_button.clicked.connect(self.submit_current_input)
+        composer_layout.addWidget(
+            self._send_button, 0, Qt.AlignmentFlag.AlignBottom
+        )
+
+        root_layout.addWidget(composer_frame)
+
+        # Minimal footer metadata
+        footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(2, 0, 2, 0)
+        self._footer_meta = QLabel(
+            "Lokal · Qwen3-0.6B (FP16) · Enter kirim, Shift+Enter baris baru",
+            self,
+        )
+        self._footer_meta.setObjectName("footerMeta")
+        footer_row.addWidget(self._footer_meta)
+        footer_row.addStretch(1)
+        root_layout.addLayout(footer_row)
+
+    def _apply_styles(self) -> None:
+        self.setStyleSheet(
+            """
+            QWidget#chatPanel {
+                background: transparent;
+            }
+            QFrame#noticeBanner {
+                background-color: rgba(30, 41, 59, 0.72);
+                border: 1px solid rgba(100, 116, 139, 0.25);
+                border-radius: 10px;
+            }
+            QLabel#noticeLabel {
+                color: #94A3B8;
+                font-size: 10.5px;
+                line-height: 1.35;
+            }
+            QFrame#statusBar {
+                background-color: rgba(15, 23, 42, 0.75);
+                border: 1px solid rgba(71, 85, 105, 0.30);
+                border-radius: 10px;
+            }
+            QLabel#statusDot {
+                background-color: #38BDF8;
+                border-radius: 4px;
+            }
+            QLabel#statusLabel {
+                color: #CBD5E1;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QProgressBar#loadingBar {
+                background-color: rgba(51, 65, 85, 0.7);
+                border: none;
+                border-radius: 1px;
+            }
+            QProgressBar#loadingBar::chunk {
+                background-color: #38BDF8;
+                border-radius: 1px;
+            }
+            QFrame#errorBanner {
+                background-color: rgba(127, 29, 29, 0.45);
+                border: 1px solid rgba(248, 113, 113, 0.45);
+                border-radius: 10px;
+            }
+            QLabel#errorLabel {
+                color: #FECACA;
+                font-size: 11px;
+            }
+            QPushButton#errorDismissButton {
+                background-color: rgba(248, 113, 113, 0.20);
+                color: #FEE2E2;
+                border: 1px solid rgba(248, 113, 113, 0.35);
+                border-radius: 6px;
+                padding: 3px 8px;
+                font-size: 11px;
+            }
+            QPushButton#errorDismissButton:hover {
+                background-color: rgba(248, 113, 113, 0.35);
+            }
+            QScrollArea#messageScrollArea, QWidget#messagesContainer {
+                background: transparent;
+            }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 6px;
+                margin: 2px 0px;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(148, 163, 184, 0.28);
+                border-radius: 3px;
+                min-height: 24px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+            QFrame#welcomeCard {
+                background-color: rgba(30, 41, 59, 0.58);
+                border: 1px solid rgba(125, 211, 252, 0.16);
+                border-radius: 14px;
+            }
+            QLabel#welcomeTitle {
+                color: #F1F5F9;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QLabel#welcomeTagline {
+                color: #7DD3FC;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QLabel#welcomeBody {
+                color: #CBD5E1;
+                font-size: 12px;
+                line-height: 1.45;
+            }
+            QFrame#assistantBubble {
+                background-color: rgba(30, 41, 59, 0.78);
+                border: 1px solid rgba(148, 163, 184, 0.20);
+                border-radius: 12px;
+            }
+            QFrame#userBubble {
+                background-color: rgba(14, 116, 144, 0.32);
+                border: 1px solid rgba(56, 189, 248, 0.35);
+                border-radius: 12px;
+            }
+            QLabel#assistantSender {
+                color: #7DD3FC;
+                font-size: 10.5px;
+                font-weight: 600;
+            }
+            QLabel#userSender {
+                color: #BAE6FD;
+                font-size: 10.5px;
+                font-weight: 600;
+            }
+            QLabel#messageBody {
+                color: #E2E8F0;
+                font-size: 12px;
+                line-height: 1.42;
+            }
+            QLabel#messageMeta {
+                color: #64748B;
+                font-size: 9.5px;
+            }
+            QFrame#composerFrame {
+                background-color: rgba(15, 23, 42, 0.90);
+                border: 1px solid rgba(71, 85, 105, 0.45);
+                border-radius: 12px;
+            }
+            QPlainTextEdit#composerInput {
+                background: transparent;
+                border: none;
+                color: #F1F5F9;
+                font-size: 12px;
+                padding: 4px 2px;
+                selection-background-color: rgba(56, 189, 248, 0.35);
+            }
+            QPlainTextEdit#composerInput:disabled {
+                color: #64748B;
+            }
+            QPushButton#sendButton {
+                background-color: rgba(14, 165, 233, 0.26);
+                color: #E0F2FE;
+                border: 1px solid rgba(56, 189, 248, 0.48);
+                border-radius: 8px;
+                padding: 6px 13px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton#sendButton:hover {
+                background-color: rgba(14, 165, 233, 0.42);
+            }
+            QPushButton#sendButton:disabled {
+                background-color: rgba(51, 65, 85, 0.50);
+                color: #64748B;
+                border: 1px solid rgba(71, 85, 105, 0.30);
+            }
+            QLabel#footerMeta {
+                color: #64748B;
+                font-size: 10px;
+            }
+            """
+        )
+
+    def set_status(self, text: str, level: str = "info") -> None:
+        """Update status text and indicator dot color."""
+        color_map = {
+            "info": "#38BDF8",
+            "loading": "#FBBF24",
+            "ok": "#34D399",
+            "error": "#F87171",
+        }
+        dot_color = color_map.get(level, "#38BDF8")
+        self._status_text = text
+        self._status_label.setText(text)
+        self._status_dot.setStyleSheet(
+            f"background-color: {dot_color}; border-radius: 4px;"
+        )
+
+    def set_model_loaded(self, loaded: bool, detail: Optional[str] = None) -> None:
+        """Update idle status and footer when local model is loaded or unloaded."""
+        self._model_loaded = bool(loaded)
+        if loaded:
+            self._idle_status_text = detail or "Siap · Qwen3-0.6B aktif (CUDA FP16)"
+            self._footer_meta.setText(
+                "Lokal · Qwen3-0.6B aktif (CUDA) · Enter kirim, Shift+Enter baris baru"
+            )
+            if not self._is_loading and not self._error_message:
+                self.set_status(self._idle_status_text, level="ok")
+        else:
+            self._idle_status_text = detail or DEFAULT_IDLE_STATUS_ID
+            self._footer_meta.setText(
+                "Lokal · Qwen3-0.6B belum dimuat · Enter kirim, Shift+Enter baris baru"
+            )
+            if not self._is_loading and not self._error_message:
+                self.set_status(self._idle_status_text, level="info")
+
+    def set_loading(
+        self, is_loading: bool, message: str = "CASSANDRA sedang berpikir..."
+    ) -> None:
+        """Toggle the non-blocking loading indicator and gate input controls."""
+        self._is_loading = bool(is_loading)
+        self._loading_bar.setVisible(self._is_loading)
+        self._input_field.setEnabled(not self._is_loading)
+        self._send_button.setEnabled(not self._is_loading)
+
+        if self._is_loading:
+            self.set_status(message, level="loading")
+        else:
+            level = "ok" if self._model_loaded else "info"
+            self.set_status(self._idle_status_text, level=level)
+            self._input_field.setFocus()
+        logger.debug("ChatPanel loading state changed: %s", self._is_loading)
+
+    def set_error(self, message: Optional[str]) -> None:
+        """Display or clear a user-visible error banner."""
+        cleaned = message.strip() if message else None
+        self._error_message = cleaned
+        if cleaned:
+            self._error_label.setText(cleaned)
+            self._error_frame.setVisible(True)
+            self.set_status("Terjadi kendala", level="error")
+            logger.warning("ChatPanel error banner displayed.")
+        else:
+            self._error_label.setText("")
+            self._error_frame.setVisible(False)
+            if not self._is_loading:
+                level = "ok" if self._model_loaded else "info"
+                self.set_status(self._idle_status_text, level=level)
+
+    def _scroll_to_bottom(self) -> None:
+        scrollbar = self._scroll_area.verticalScrollBar()
+        if scrollbar is not None:
+            scrollbar.setValue(scrollbar.maximum())
+
+    def _append_bubble(
+        self,
+        sender: str,
+        text: str,
+        is_user: bool,
+        meta_text: Optional[str] = None,
+    ) -> None:
+        row_widget = QWidget(self._messages_container)
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(0)
+
+        card = QFrame(row_widget)
+        card.setObjectName("userBubble" if is_user else "assistantBubble")
+        card.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
+
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(11, 9, 11, 9)
+        card_layout.setSpacing(4)
+
+        sender_label = QLabel(sender, card)
+        sender_label.setObjectName("userSender" if is_user else "assistantSender")
+        card_layout.addWidget(sender_label)
+
+        body_label = QLabel(text, card)
+        body_label.setObjectName("messageBody")
+        body_label.setWordWrap(True)
+        body_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        card_layout.addWidget(body_label)
+
+        if meta_text:
+            meta_label = QLabel(meta_text, card)
+            meta_label.setObjectName("messageMeta")
+            card_layout.addWidget(meta_label)
+
+        if is_user:
+            row_layout.addSpacing(34)
+            row_layout.addWidget(card, 1)
+        else:
+            row_layout.addWidget(card, 1)
+            row_layout.addSpacing(22)
+
+        insert_index = max(0, self._messages_layout.count() - 1)
+        self._messages_layout.insertWidget(insert_index, row_widget)
+        self._message_count += 1
+
+        # Scroll smoothly after layout geometry updates
+        QTimer.singleShot(0, self._scroll_to_bottom)
+
+    def add_message(self, sender: str, text: str) -> None:
+        """Append a styled message bubble (preserves Milestone 1 public API)."""
+        is_user = sender.strip().lower() in ("kamu", "user", "pengguna")
+        self._append_bubble(sender=sender, text=text, is_user=is_user)
+
+    def add_user_message(self, text: str) -> None:
+        """Append a user bubble to the viewport."""
+        self._append_bubble(sender="Kamu", text=text, is_user=True)
+
+    def add_assistant_message(
+        self, text: str, meta_text: Optional[str] = None
+    ) -> None:
+        """Append an assistant bubble and record the reply in local history."""
+        self._history.append({"role": "assistant", "content": text})
+        self._append_bubble(
+            sender="CASSANDRA", text=text, is_user=False, meta_text=meta_text
+        )
+
+    def rollback_last_unanswered_user_turn(self) -> None:
+        """Remove the last user entry from context history if generation failed."""
+        if self._history and self._history[-1].get("role") == "user":
+            self._history.pop()
+
+    def submit_text(self, text: str) -> bool:
+        """Programmatically submit a user message through the standard UI flow."""
+        if self._is_loading:
+            return False
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return False
+
+        self.set_error(None)
+        prior_history = self.get_history()
+        self._history.append({"role": "user", "content": cleaned})
+        self.add_user_message(cleaned)
+        self.set_loading(True, "Menyiapkan respons lokal...")
+        self.message_submitted.emit(cleaned, prior_history)
+        return True
+
+    def submit_current_input(self) -> bool:
+        """Read text from the composer, clear it, and emit message_submitted."""
+        if self._is_loading:
+            return False
+        raw_text = self._input_field.toPlainText()
+        cleaned = raw_text.strip()
+        if not cleaned:
+            return False
+        self._input_field.clear()
+        return self.submit_text(cleaned)
+
+    def set_input_text(self, text: str) -> None:
+        """Set text in the composer input (helper for UI tests and shortcuts)."""
+        self._input_field.setPlainText(text)

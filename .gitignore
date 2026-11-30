@@ -1,0 +1,37 @@
+# Python virtual environment & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Environment variables & secrets
+.env
+.env.*
+*.key
+*.pem
+
+# Local private user data (never commit personal journals or feedback)
+data/journal/*
+!data/journal/.gitkeep
+data/feedback/*
+!data/feedback/.gitkeep
+data/evaluations/*
+!data/evaluations/.gitkeep
+!data/evaluations/synthetic_*.json
+!data/evaluations/milestone*_baseline_*.md
+!data/evaluations/milestone*_baseline_*.json
+*.db
+*.sqlite
+*.sqlite3
+
+# Large local model weights & adapter checkpoints
+models/base/*
+!models/base/.gitkeep
+models/adapters/*
+!models/adapters/.gitkeep
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db

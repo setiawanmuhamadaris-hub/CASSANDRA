@@ -1,0 +1,43 @@
+{
+  "app_name": "CASSANDRA",
+  "full_name": "Caring Assistant for Self-awareness, Support, Adaptation, Nurturing, Daily Reflection, and Autonomy",
+  "tagline": "Your Personal AI Wellness Companion.",
+  "non_clinical_notice": "Pendamping refleksi diri & kesejahteraan non-klinis — bukan layanan diagnosis atau terapi medis.",
+  "welcome_message": "Halo, aku CASSANDRA. Kamu bisa menuliskan apa yang sedang kamu pikirkan atau rasakan. Aku di sini untuk menemanimu berefleksi.",
+  "window": {
+    "initial_mode": "expanded",
+    "compact_size": [64, 64],
+    "expanded_size": [390, 560],
+    "min_expanded_size": [320, 420],
+    "always_on_top": true,
+    "margin_px": 24,
+    "opacity": 0.98
+  },
+  "model": {
+    "model_id": "Qwen/Qwen3-0.6B",
+    "dtype": "float16",
+    "enable_thinking": false,
+    "local_files_only": false,
+    "lazy_load": true
+  },
+  "inference": {
+    "max_prompt_tokens": 2048,
+    "max_history_messages": 16,
+    "max_new_tokens": 256,
+    "do_sample": true,
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20,
+    "repetition_penalty": 1.08
+  },
+  "paths": {
+    "data_dir": "data",
+    "journal_dir": "data/journal",
+    "feedback_dir": "data/feedback",
+    "evaluations_dir": "data/evaluations",
+    "models_dir": "models",
+    "base_model_dir": "models/base",
+    "adapters_dir": "models/adapters",
+    "hf_cache_dir": "D:\\Experiment Area\\cache\\huggingface"
+  }
+}

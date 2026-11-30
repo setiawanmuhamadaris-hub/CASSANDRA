@@ -1,0 +1,22 @@
+# CASSANDRA — Milestone 1 & Milestone 2 (Desktop UI + Local CUDA Inference)
+# Install into project-local .venv on drive D: with:
+#   .\.venv\Scripts\pip.exe install --cache-dir "D:\Experiment Area\cache\pip" -r requirements.txt
+# (See D:\Experiment Area\STRUKTUR_DIREKTORI.txt)
+
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+# Desktop UI & Testing (Milestone 1)
+PySide6==6.12.0
+pytest==9.2.0
+
+# Local GPU Inference (Milestone 2 — Windows + Python 3.13 + CUDA 12.8)
+torch==2.11.0+cu128
+transformers==5.24.1
+accelerate==1.16.0
+safetensors==0.8.0
+huggingface_hub==2.5.0
+tokenizers==0.23.3
+
+# --- Planned for Milestone 3/4 (Continual Learning / Kaggle Training) ---
+# Do NOT install locally yet.
+# peft

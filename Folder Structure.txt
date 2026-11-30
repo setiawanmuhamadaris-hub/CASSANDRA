@@ -1,0 +1,42 @@
+MindLoop-CL/
+│
+├── desktop/
+│   ├── main.py
+│   ├── ui/
+│   │   ├── floating_widget.py
+│   │   ├── chat_panel.py
+│   │   └── journal_panel.py
+│   └── assets/
+│
+├── core/
+│   ├── inference.py
+│   ├── model_loader.py
+│   ├── safety.py
+│   └── prompt_manager.py
+│
+├── continual_learning/
+│   ├── feedback_collector.py
+│   ├── experience_store.py
+│   ├── dataset_builder.py
+│   ├── adapter_manager.py
+│   └── training_pipeline.py
+│
+├── data/
+│   ├── journal/
+│   ├── feedback/
+│   └── evaluations/
+│
+├── kaggle/
+│   ├── train_lora.ipynb
+│   ├── train.py
+│   ├── evaluate.py
+│   └── export_adapter.py
+│
+├── models/
+│   ├── base/
+│   └── adapters/
+│
+├── tests/
+├── configs/
+├── requirements.txt
+└── README.md

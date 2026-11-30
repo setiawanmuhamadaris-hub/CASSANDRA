@@ -1,0 +1,642 @@
+"""Entry point and non-blocking inference controller for CASSANDRA desktop app.
+
+Usage:
+    python -m desktop.main
+    python -m desktop.main --start-compact
+    python -m desktop.main --auto-close-ms 1500
+    python -m desktop.main --smoke-prompt "Halo CASSANDRA, aku sedikit lelah hari ini."
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Optional
+
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+from core.inference import (
+    InferenceCancelledError,
+    InferenceEngine,
+    InferenceError,
+    InferenceOOMError,
+    InferenceResult,
+)
+from core.model_loader import (
+    CudaUnavailableError,
+    ModelLoaderError,
+    ModelOOMError,
+    get_shared_model_loader,
+    reset_shared_model_loader,
+)
+from desktop.ui.chat_panel import ChatPanel
+from desktop.ui.floating_widget import FloatingWidget, WindowMode
+
+logger = logging.getLogger("cassandra.desktop")
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "configs" / "app_config.json"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "app_name": "CASSANDRA",
+    "tagline": "Your Personal AI Wellness Companion.",
+    "non_clinical_notice": (
+        "Pendamping refleksi diri & kesejahteraan non-klinis — "
+        "bukan layanan diagnosis atau terapi medis."
+    ),
+    "welcome_message": (
+        "Halo, aku CASSANDRA. Kamu bisa menuliskan apa yang sedang kamu "
+        "pikirkan atau rasakan. Aku di sini untuk menemanimu berefleksi."
+    ),
+    "window": {
+        "initial_mode": "expanded",
+        "compact_size": [64, 64],
+        "expanded_size": [390, 560],
+        "always_on_top": True,
+        "margin_px": 24,
+        "opacity": 0.98,
+    },
+    "model": {
+        "model_id": "Qwen/Qwen3-0.6B",
+        "dtype": "float16",
+        "enable_thinking": False,
+        "local_files_only": False,
+        "lazy_load": True,
+    },
+    "inference": {
+        "max_prompt_tokens": 2048,
+        "max_history_messages": 16,
+        "max_new_tokens": 256,
+        "do_sample": True,
+        "temperature": 0.7,
+        "top_p": 0.8,
+        "top_k": 20,
+        "repetition_penalty": 1.08,
+    },
+    "paths": {
+        "data_dir": "data",
+        "journal_dir": "data/journal",
+        "feedback_dir": "data/feedback",
+        "evaluations_dir": "data/evaluations",
+        "models_dir": "models",
+        "base_model_dir": "models/base",
+        "adapters_dir": "models/adapters",
+        "hf_cache_dir": r"D:\Experiment Area\cache\huggingface",
+    },
+}
+
+
+class InferenceWorker(QObject):
+    """Qt worker object living on a dedicated background QThread.
+
+    Never mutates Qt widgets directly; communicates exclusively via Qt signals.
+    """
+
+    status_updated = Signal(str)
+    model_state_changed = Signal(bool, str)
+    generation_finished = Signal(object)
+    generation_failed = Signal(str)
+    preload_finished = Signal(bool, str)
+    unload_finished = Signal()
+
+    def __init__(
+        self,
+        engine: InferenceEngine,
+        cancel_event: threading.Event,
+    ) -> None:
+        super().__init__()
+        self._engine = engine
+        self._cancel_event = cancel_event
+
+    @Slot(str, list)
+    def run_generation(
+        self, user_message: str, history: list[dict[str, str]]
+    ) -> None:
+        """Execute local inference off the GUI thread."""
+        if self._cancel_event.is_set():
+            return
+
+        was_loaded = self._engine.model_loader.is_loaded
+        try:
+            result = self._engine.generate_reply(
+                user_message=user_message,
+                history=history,
+                status_callback=self._emit_status,
+                cancel_event=self._cancel_event,
+            )
+            if self._cancel_event.is_set():
+                return
+
+            if not was_loaded and self._engine.model_loader.is_loaded:
+                self.model_state_changed.emit(
+                    True,
+                    f"Siap · {self._engine.model_loader.model_id} aktif (CUDA)",
+                )
+            self.generation_finished.emit(result)
+
+        except InferenceCancelledError:
+            logger.info("Background inference cancelled cleanly.")
+        except (CudaUnavailableError, ModelOOMError, InferenceOOMError) as exc:
+            self.generation_failed.emit(str(exc))
+        except (ModelLoaderError, InferenceError, ValueError) as exc:
+            self.generation_failed.emit(str(exc))
+        except Exception as exc:
+            logger.exception("Unexpected error during background inference.")
+            self.generation_failed.emit(
+                f"Terjadi kesalahan tak terduga saat inferensi lokal: {exc}"
+            )
+
+    @Slot()
+    def run_preload(self) -> None:
+        """Explicitly pre-load the local model off the GUI thread."""
+        if self._cancel_event.is_set():
+            return
+        try:
+            self._emit_status("Memuat model lokal Qwen3-0.6B...")
+            self._engine.model_loader.load()
+            if self._cancel_event.is_set():
+                return
+            detail = f"Siap · {self._engine.model_loader.model_id} aktif (CUDA)"
+            self.model_state_changed.emit(True, detail)
+            self.preload_finished.emit(True, detail)
+        except Exception as exc:
+            self.preload_finished.emit(False, str(exc))
+
+    @Slot()
+    def run_unload(self) -> None:
+        """Explicitly unload the local model and free GPU VRAM."""
+        try:
+            self._engine.model_loader.unload()
+        finally:
+            self.model_state_changed.emit(False, "Siap · Model dilepas (lazy)")
+            self.unload_finished.emit()
+
+    def _emit_status(self, message: str) -> None:
+        if not self._cancel_event.is_set():
+            self.status_updated.emit(message)
+
+
+class ChatSessionController(QObject):
+    """Bridges ChatPanel (GUI thread) and InferenceWorker (background QThread)."""
+
+    _trigger_generate = Signal(str, list)
+    _trigger_preload = Signal()
+    _trigger_unload = Signal()
+
+    turn_completed = Signal(object)
+    turn_failed = Signal(str)
+
+    def __init__(
+        self,
+        chat_panel: ChatPanel,
+        engine: InferenceEngine,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._chat_panel = chat_panel
+        self._engine = engine
+        self._cancel_event = threading.Event()
+        self._shutting_down = False
+        self._busy = False
+
+        self._thread = QThread(self)
+        self._thread.setObjectName("CassandraInferenceThread")
+        self._worker = InferenceWorker(
+            engine=self._engine,
+            cancel_event=self._cancel_event,
+        )
+        self._worker.moveToThread(self._thread)
+
+        # Queued connections: GUI -> Worker thread
+        self._trigger_generate.connect(
+            self._worker.run_generation, Qt.ConnectionType.QueuedConnection
+        )
+        self._trigger_preload.connect(
+            self._worker.run_preload, Qt.ConnectionType.QueuedConnection
+        )
+        self._trigger_unload.connect(
+            self._worker.run_unload, Qt.ConnectionType.QueuedConnection
+        )
+
+        # Queued connections: Worker thread -> GUI thread
+        self._worker.status_updated.connect(
+            self._on_status_updated, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.model_state_changed.connect(
+            self._on_model_state_changed, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.generation_finished.connect(
+            self._on_generation_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.generation_failed.connect(
+            self._on_generation_failed, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.preload_finished.connect(
+            self._on_preload_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.unload_finished.connect(
+            self._on_unload_finished, Qt.ConnectionType.QueuedConnection
+        )
+
+        # Bind UI submissions
+        self._chat_panel.message_submitted.connect(self._on_message_submitted)
+        self._thread.start()
+
+    @property
+    def is_busy(self) -> bool:
+        return self._busy
+
+    @property
+    def worker_thread(self) -> QThread:
+        return self._thread
+
+    @Slot(str, list)
+    def _on_message_submitted(
+        self, user_message: str, history: list[dict[str, str]]
+    ) -> None:
+        if self._shutting_down or self._busy:
+            return
+        self._busy = True
+        self._cancel_event.clear()
+        self._trigger_generate.emit(user_message, history)
+
+    def request_preload(self) -> None:
+        """Trigger explicit background model loading."""
+        if self._shutting_down or self._busy:
+            return
+        self._busy = True
+        self._cancel_event.clear()
+        self._chat_panel.set_error(None)
+        self._chat_panel.set_loading(True, "Memuat model lokal Qwen3-0.6B...")
+        self._trigger_preload.emit()
+
+    def request_unload(self) -> None:
+        """Trigger explicit background model unloading to free VRAM."""
+        if self._shutting_down or self._busy:
+            return
+        self._busy = True
+        self._chat_panel.set_loading(True, "Melepas model & membebaskan VRAM...")
+        self._trigger_unload.emit()
+
+    @Slot(str)
+    def _on_status_updated(self, message: str) -> None:
+        if self._shutting_down:
+            return
+        if self._chat_panel.is_loading:
+            self._chat_panel.set_status(message, level="loading")
+
+    @Slot(bool, str)
+    def _on_model_state_changed(self, is_loaded: bool, detail: str) -> None:
+        if self._shutting_down:
+            return
+        self._chat_panel.set_model_loaded(is_loaded, detail=detail)
+
+    @Slot(object)
+    def _on_generation_finished(self, result: object) -> None:
+        self._busy = False
+        if self._shutting_down:
+            return
+
+        if isinstance(result, InferenceResult):
+            if result.used_model:
+                meta = f"{result.latency_ms / 1000.0:.2f} dtk · {result.generated_tokens} token"
+            else:
+                meta = "Dukungan keamanan lokal"
+            self._chat_panel.add_assistant_message(
+                result.response_text, meta_text=meta
+            )
+            self._chat_panel.set_loading(False)
+            self.turn_completed.emit(result)
+        else:
+            self._chat_panel.set_loading(False)
+
+    @Slot(str)
+    def _on_generation_failed(self, error_text: str) -> None:
+        self._busy = False
+        if self._shutting_down:
+            return
+        self._chat_panel.rollback_last_unanswered_user_turn()
+        self._chat_panel.set_loading(False)
+        self._chat_panel.set_error(error_text)
+        self.turn_failed.emit(error_text)
+
+    @Slot(bool, str)
+    def _on_preload_finished(self, ok: bool, detail: str) -> None:
+        self._busy = False
+        if self._shutting_down:
+            return
+        self._chat_panel.set_loading(False)
+        if not ok:
+            self._chat_panel.set_error(detail)
+
+    @Slot()
+    def _on_unload_finished(self) -> None:
+        self._busy = False
+        if self._shutting_down:
+            return
+        self._chat_panel.set_loading(False)
+
+    def shutdown(self, timeout_ms: int = 8000, unload_model: bool = True) -> None:
+        """Safely cancel pending work, stop the QThread, and release VRAM."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._cancel_event.set()
+
+        if self._thread.isRunning():
+            self._thread.quit()
+            finished = self._thread.wait(timeout_ms)
+            if not finished:
+                logger.warning(
+                    "Inference thread did not stop within %d ms; continuing shutdown.",
+                    timeout_ms,
+                )
+
+        if unload_model:
+            try:
+                self._engine.model_loader.unload()
+            except Exception as exc:
+                logger.warning("Error unloading model on shutdown: %s", exc)
+
+
+def configure_logging(verbose: bool = False) -> None:
+    """Configure concise structured application logging."""
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
+    """Load application configuration from JSON with safe nested fallback defaults."""
+    path = config_path or DEFAULT_CONFIG_PATH
+    merged: dict[str, Any] = {
+        **DEFAULT_CONFIG,
+        "window": dict(DEFAULT_CONFIG["window"]),
+        "model": dict(DEFAULT_CONFIG["model"]),
+        "inference": dict(DEFAULT_CONFIG["inference"]),
+        "paths": dict(DEFAULT_CONFIG["paths"]),
+    }
+    if not path.exists():
+        logger.warning("Config file not found at %s; using defaults.", path)
+        return merged
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            nested_keys = ("window", "model", "inference", "paths")
+            merged.update({k: v for k, v in raw.items() if k not in nested_keys})
+            for key in nested_keys:
+                override = raw.get(key)
+                if isinstance(override, dict):
+                    merged[key].update(override)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.error("Failed to read config %s (%s); using defaults.", path, exc)
+
+    return merged
+
+
+def create_app_icon(size: int = 64) -> QIcon:
+    """Generate CASSANDRA's dark-mode emblem icon programmatically."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    rect = pixmap.rect().adjusted(4, 4, -4, -4)
+    gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    gradient.setColorAt(0.0, QColor("#1D4ED8"))
+    gradient.setColorAt(1.0, QColor("#0F172A"))
+
+    painter.setBrush(QBrush(gradient))
+    painter.setPen(QPen(QColor("#38BDF8"), 2.5))
+    painter.drawEllipse(rect)
+
+    font = painter.font()
+    font.setPointSize(int(size * 0.42))
+    font.setBold(True)
+    painter.setFont(font)
+    painter.setPen(QColor("#F0F9FF"))
+    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "C")
+
+    painter.end()
+    return QIcon(pixmap)
+
+
+def create_tray_icon(
+    app: QApplication,
+    widget: FloatingWidget,
+    icon: QIcon,
+    controller: Optional[ChatSessionController] = None,
+) -> Optional[QSystemTrayIcon]:
+    """Create and wire Windows system tray controls if tray is available."""
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        logger.info("System tray is not available in this session; skipping tray icon.")
+        return None
+
+    tray = QSystemTrayIcon(icon, app)
+    tray.setToolTip("CASSANDRA — Your Personal AI Wellness Companion")
+
+    menu = QMenu()
+    show_action = QAction("Show CASSANDRA", menu)
+    show_action.triggered.connect(widget.restore_and_focus)
+    menu.addAction(show_action)
+
+    toggle_mode_action = QAction("Toggle Compact / Expanded", menu)
+    toggle_mode_action.triggered.connect(widget.toggle_mode)
+    menu.addAction(toggle_mode_action)
+
+    pin_action = QAction("Always on Top", menu)
+    pin_action.setCheckable(True)
+    pin_action.setChecked(widget.is_always_on_top)
+    pin_action.triggered.connect(widget.set_always_on_top)
+    widget.always_on_top_changed.connect(pin_action.setChecked)
+    menu.addAction(pin_action)
+
+    if controller is not None:
+        menu.addSeparator()
+        preload_action = QAction("Muat Model Lokal (Qwen3-0.6B)", menu)
+        preload_action.triggered.connect(controller.request_preload)
+        menu.addAction(preload_action)
+
+        unload_action = QAction("Lepas Model (Bebaskan VRAM)", menu)
+        unload_action.triggered.connect(controller.request_unload)
+        menu.addAction(unload_action)
+
+    menu.addSeparator()
+
+    hide_action = QAction("Hide to Tray", menu)
+    hide_action.triggered.connect(widget.hide)
+    menu.addAction(hide_action)
+
+    quit_action = QAction("Quit CASSANDRA", menu)
+    quit_action.triggered.connect(widget.close)
+    menu.addAction(quit_action)
+
+    tray.setContextMenu(menu)
+
+    def _on_tray_activated(reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if widget.isVisible() and not widget.isMinimized():
+                widget.raise_()
+                widget.activateWindow()
+            else:
+                widget.restore_and_focus()
+
+    tray.activated.connect(_on_tray_activated)
+    widget.hide_to_tray_requested.connect(widget.hide)
+
+    tray.show()
+    logger.info("System tray icon initialized.")
+    return tray
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    """Parse desktop launcher CLI arguments."""
+    parser = argparse.ArgumentParser(
+        description="Launch the CASSANDRA local AI desktop companion."
+    )
+    parser.add_argument(
+        "--start-compact",
+        action="store_true",
+        help="Start in compact floating bubble mode instead of expanded panel mode.",
+    )
+    parser.add_argument(
+        "--no-tray",
+        action="store_true",
+        help="Disable system tray icon integration.",
+    )
+    parser.add_argument(
+        "--auto-close-ms",
+        type=int,
+        default=0,
+        help="Optional timer in milliseconds to close cleanly (used for smoke tests).",
+    )
+    parser.add_argument(
+        "--smoke-prompt",
+        type=str,
+        default="",
+        help=(
+            "Optional synthetic prompt for end-to-end live GUI smoke testing: "
+            "sends one message, waits for local response, and closes cleanly."
+        ),
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    """Run the CASSANDRA floating desktop application with lazy local inference."""
+    args = parse_args(argv)
+    configure_logging(verbose=args.verbose)
+
+    config = load_app_config()
+    if args.start_compact:
+        config.setdefault("window", {})["initial_mode"] = WindowMode.COMPACT.value
+
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setApplicationName(str(config.get("app_name", "CASSANDRA")))
+    app.setQuitOnLastWindowClosed(False)
+
+    icon = create_app_icon()
+    app.setWindowIcon(icon)
+
+    widget = FloatingWidget(config=config)
+    widget.setWindowIcon(icon)
+
+    # Lazy local inference controller (does NOT load weights until first message or explicit preload)
+    model_loader = get_shared_model_loader(config)
+    engine = InferenceEngine.from_config(model_loader=model_loader, config=config)
+    controller = ChatSessionController(
+        chat_panel=widget.chat_panel,
+        engine=engine,
+        parent=widget,
+    )
+
+    tray: Optional[QSystemTrayIcon] = None
+    if not args.no_tray:
+        tray = create_tray_icon(
+            app=app, widget=widget, icon=icon, controller=controller
+        )
+
+    smoke_exit_code = [0]
+
+    def _shutdown() -> None:
+        controller.shutdown(timeout_ms=8000, unload_model=True)
+        reset_shared_model_loader()
+        if tray is not None:
+            tray.hide()
+        app.quit()
+
+    widget.close_requested.connect(_shutdown)
+    widget.show()
+    logger.info(
+        "CASSANDRA launched (mode=%s, always_on_top=%s, model_loaded=%s).",
+        widget.mode.value,
+        widget.is_always_on_top,
+        model_loader.is_loaded,
+    )
+
+    if args.smoke_prompt.strip():
+        smoke_prompt = args.smoke_prompt.strip()
+
+        def _on_smoke_done(result: object) -> None:
+            if isinstance(result, InferenceResult):
+                logger.info(
+                    "Smoke prompt completed | used_model=%s latency=%.1f ms gen_tok=%d peak_vram=%s MiB",
+                    result.used_model,
+                    result.latency_ms,
+                    result.generated_tokens,
+                    result.peak_vram_mb,
+                )
+                print(f"[SMOKE_RESPONSE] {result.response_text}")
+            QTimer.singleShot(300, widget.close)
+
+        def _on_smoke_failed(err: str) -> None:
+            logger.error("Smoke prompt failed: %s", err)
+            smoke_exit_code[0] = 2
+            QTimer.singleShot(300, widget.close)
+
+        controller.turn_completed.connect(_on_smoke_done)
+        controller.turn_failed.connect(_on_smoke_failed)
+        QTimer.singleShot(
+            400, lambda: widget.chat_panel.submit_text(smoke_prompt)
+        )
+
+    if args.auto_close_ms and args.auto_close_ms > 0:
+        logger.info("Scheduled auto-close smoke timer: %d ms.", args.auto_close_ms)
+        QTimer.singleShot(args.auto_close_ms, widget.close)
+
+    exit_code = int(app.exec())
+    final_code = smoke_exit_code[0] if smoke_exit_code[0] != 0 else exit_code
+    logger.info("CASSANDRA exited cleanly with code %d.", final_code)
+    return final_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
