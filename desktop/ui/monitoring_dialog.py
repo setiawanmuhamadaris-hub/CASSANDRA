@@ -1,0 +1,614 @@
+"""Dark-mode Model Monitoring & Model Switcher dialog for CASSANDRA (M4).
+
+Displays every required metric separately (explicitly avoiding any composite
+"model quality score"), supports 4 time-window filters, lets the user switch
+between registered base/adapter models safely in the background, and exports
+local metadata-only CSV/JSON monitoring reports.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Callable, Optional
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.model_loader import ModelLoader, SwitchResult, measure_memory_snapshot
+from core.model_monitor import ModelMonitor, MonitoringSummary, TimeFilter
+from core.model_registry import ModelRegistry, resolve_adapter_availability
+
+logger = logging.getLogger(__name__)
+
+_MONITOR_QSS = """
+QDialog {
+    background-color: #0B1120;
+    color: #E2E8F0;
+}
+QLabel {
+    color: #E2E8F0;
+    font-size: 12px;
+}
+QLabel#titleLabel {
+    color: #F8FAFC;
+    font-size: 15px;
+    font-weight: 700;
+}
+QLabel#sectionTitle {
+    color: #7DD3FC;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#mutedHint {
+    color: #94A3B8;
+    font-size: 11px;
+}
+QLabel#metricValue {
+    color: #F8FAFC;
+    font-size: 14px;
+    font-weight: 700;
+}
+QLabel#metricCaption {
+    color: #94A3B8;
+    font-size: 10.5px;
+}
+QFrame#card {
+    background-color: rgba(15, 23, 42, 0.88);
+    border: 1px solid rgba(71, 85, 105, 0.42);
+    border-radius: 10px;
+}
+QFrame#noticeBox {
+    background-color: rgba(30, 41, 59, 0.65);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 8px;
+}
+QFrame#alertBanner {
+    background-color: rgba(120, 53, 15, 0.42);
+    border: 1px solid rgba(251, 191, 36, 0.48);
+    border-radius: 8px;
+}
+QLabel#alertText {
+    color: #FDE68A;
+    font-size: 11px;
+}
+QComboBox, QListWidget, QTableWidget {
+    background-color: #0F172A;
+    color: #F1F5F9;
+    border: 1px solid rgba(71, 85, 105, 0.50);
+    border-radius: 8px;
+    font-size: 11.5px;
+}
+QHeaderView::section {
+    background-color: #1E293B;
+    color: #CBD5E1;
+    border: none;
+    padding: 5px 6px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton {
+    background-color: rgba(30, 41, 59, 0.85);
+    color: #E2E8F0;
+    border: 1px solid rgba(100, 116, 139, 0.45);
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 11.5px;
+    font-weight: 500;
+}
+QPushButton:hover {
+    background-color: rgba(51, 65, 85, 0.90);
+}
+QPushButton#primaryButton {
+    background-color: rgba(14, 165, 233, 0.28);
+    color: #E0F2FE;
+    border: 1px solid rgba(56, 189, 248, 0.50);
+    font-weight: 600;
+}
+QPushButton#primaryButton:hover {
+    background-color: rgba(14, 165, 233, 0.45);
+}
+QPushButton:disabled {
+    color: #64748B;
+    background-color: rgba(30, 41, 59, 0.40);
+}
+"""
+
+_TIME_FILTER_OPTIONS: tuple[tuple[str, TimeFilter], ...] = (
+    ("Last 24 hours", TimeFilter.LAST_24H),
+    ("Last 7 days", TimeFilter.LAST_7D),
+    ("Last 30 days", TimeFilter.LAST_30D),
+    ("All time", TimeFilter.ALL_TIME),
+)
+
+
+def _fmt_num(val: Optional[float], suffix: str = "", digits: int = 1) -> str:
+    if val is None:
+        return "—"
+    return f"{val:.{digits}f}{suffix}"
+
+
+class ModelMonitoringDialog(QDialog):
+    """Local Alpha Model Monitoring dashboard, switcher, and metadata exporter."""
+
+    def __init__(
+        self,
+        monitor: ModelMonitor,
+        registry: ModelRegistry,
+        model_loader: ModelLoader,
+        *,
+        on_switch_requested: Optional[Callable[[str], None]] = None,
+        on_unload_requested: Optional[Callable[[], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._monitor = monitor
+        self._registry = registry
+        self._model_loader = model_loader
+        self._on_switch_requested = on_switch_requested
+        self._on_unload_requested = on_unload_requested
+        self._last_summary: Optional[MonitoringSummary] = None
+
+        self.setWindowTitle("CASSANDRA — Model Monitoring & Model Switcher")
+        self.setMinimumSize(780, 640)
+        self.setStyleSheet(_MONITOR_QSS)
+
+        self._build_ui()
+        self.refresh_dashboard()
+
+    @property
+    def last_summary(self) -> Optional[MonitoringSummary]:
+        return self._last_summary
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # Header + time filter
+        header_row = QHBoxLayout()
+        title = QLabel("Model Monitoring (Lokal · Metadata Only)", self)
+        title.setObjectName("titleLabel")
+        header_row.addWidget(title, 1)
+
+        filter_lbl = QLabel("Rentang waktu:", self)
+        filter_lbl.setObjectName("mutedHint")
+        header_row.addWidget(filter_lbl)
+
+        self._filter_combo = QComboBox(self)
+        for label, tf in _TIME_FILTER_OPTIONS:
+            self._filter_combo.addItem(label, tf.value)
+        self._filter_combo.setCurrentIndex(3)  # All time default
+        self._filter_combo.currentIndexChanged.connect(lambda _: self.refresh_dashboard())
+        header_row.addWidget(self._filter_combo)
+
+        self._refresh_btn = QPushButton("Muat Ulang", self)
+        self._refresh_btn.clicked.connect(self.refresh_dashboard)
+        header_row.addWidget(self._refresh_btn)
+        root.addLayout(header_row)
+
+        # Notification / switch alert banner (hidden until needed)
+        self._alert_frame = QFrame(self)
+        self._alert_frame.setObjectName("alertBanner")
+        self._alert_frame.setVisible(False)
+        alert_layout = QHBoxLayout(self._alert_frame)
+        alert_layout.setContentsMargins(10, 7, 10, 7)
+        self._alert_label = QLabel("", self._alert_frame)
+        self._alert_label.setObjectName("alertText")
+        self._alert_label.setWordWrap(True)
+        alert_layout.addWidget(self._alert_label, 1)
+        root.addWidget(self._alert_frame)
+
+        # Active model & switcher card
+        model_card = QFrame(self)
+        model_card.setObjectName("card")
+        mc_layout = QVBoxLayout(model_card)
+        mc_layout.setContentsMargins(12, 10, 12, 10)
+        mc_layout.setSpacing(7)
+
+        mc_title = QLabel("Model Aktif & Penggantian Model (Single-Model VRAM Guard)", model_card)
+        mc_title.setObjectName("sectionTitle")
+        mc_layout.addWidget(mc_title)
+
+        self._active_model_label = QLabel("", model_card)
+        self._active_model_label.setWordWrap(True)
+        mc_layout.addWidget(self._active_model_label)
+
+        self._loader_status_label = QLabel("", model_card)
+        self._loader_status_label.setObjectName("mutedHint")
+        self._loader_status_label.setWordWrap(True)
+        mc_layout.addWidget(self._loader_status_label)
+
+        switch_row = QHBoxLayout()
+        self._model_selector = QComboBox(model_card)
+        switch_row.addWidget(self._model_selector, 1)
+
+        self._switch_btn = QPushButton("Ganti & Muat Model", model_card)
+        self._switch_btn.setObjectName("primaryButton")
+        self._switch_btn.clicked.connect(self._on_click_switch)
+        switch_row.addWidget(self._switch_btn)
+
+        self._unload_btn = QPushButton("Lepas Model (Bebaskan VRAM)", model_card)
+        self._unload_btn.clicked.connect(self._on_click_unload)
+        switch_row.addWidget(self._unload_btn)
+        mc_layout.addLayout(switch_row)
+
+        root.addWidget(model_card)
+
+        # Separate metrics grid (NO composite quality score!)
+        metrics_grid = QGridLayout()
+        metrics_grid.setSpacing(8)
+
+        self._lbl_total_inf = self._add_metric_card(
+            metrics_grid, 0, 0, "Total Inference"
+        )
+        self._lbl_success_err = self._add_metric_card(
+            metrics_grid, 0, 1, "Sukses / Error"
+        )
+        self._lbl_avg_lat = self._add_metric_card(
+            metrics_grid, 0, 2, "Rata-rata Latensi"
+        )
+        self._lbl_avg_tps = self._add_metric_card(
+            metrics_grid, 0, 3, "Rata-rata Token/dtk"
+        )
+
+        self._lbl_vram = self._add_metric_card(
+            metrics_grid, 1, 0, "GPU VRAM (Alokasi / Bebas)"
+        )
+        self._lbl_ram = self._add_metric_card(
+            metrics_grid, 1, 1, "RAM Sistem Tersedia"
+        )
+        self._lbl_fb_counts = self._add_metric_card(
+            metrics_grid, 1, 2, "Feedback Eksplisit (+ / -)"
+        )
+        self._lbl_fb_pct = self._add_metric_card(
+            metrics_grid, 1, 3, "% Feedback Positif (Eksplisit)"
+        )
+
+        root.addLayout(metrics_grid)
+
+        # Explicit transparency note
+        note_box = QFrame(self)
+        note_box.setObjectName("noticeBox")
+        note_layout = QVBoxLayout(note_box)
+        note_layout.setContentsMargins(10, 6, 10, 6)
+        self._fb_note_label = QLabel("", note_box)
+        self._fb_note_label.setObjectName("mutedHint")
+        self._fb_note_label.setWordWrap(True)
+        note_layout.addWidget(self._fb_note_label)
+        root.addWidget(note_box)
+
+        # Recent inference activity table (metadata only)
+        recent_lbl = QLabel("Aktivitas Inference Terakhir (Metadata Saja)", self)
+        recent_lbl.setObjectName("sectionTitle")
+        root.addWidget(recent_lbl)
+
+        self._recent_table = QTableWidget(0, 7, self)
+        self._recent_table.setHorizontalHeaderLabels(
+            ["Waktu (UTC)", "Request ID", "Model", "Status", "Latensi", "Tok/dtk", "Device / Error"]
+        )
+        self._recent_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
+        self._recent_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._recent_table.setMinimumHeight(130)
+        root.addWidget(self._recent_table, 1)
+
+        # Model usage & switch history
+        hist_lbl = QLabel("Riwayat Model yang Pernah Digunakan & Perpindahan Model", self)
+        hist_lbl.setObjectName("sectionTitle")
+        root.addWidget(hist_lbl)
+
+        self._history_list = QListWidget(self)
+        self._history_list.setMaximumHeight(110)
+        root.addWidget(self._history_list)
+
+        # Local export controls
+        export_row = QHBoxLayout()
+        self._btn_export_inf = QPushButton("Ekspor Inference CSV", self)
+        self._btn_export_inf.clicked.connect(self._on_export_inference_csv)
+        export_row.addWidget(self._btn_export_inf)
+
+        self._btn_export_reg = QPushButton("Ekspor Model Registry JSON", self)
+        self._btn_export_reg.clicked.connect(self._on_export_registry_json)
+        export_row.addWidget(self._btn_export_reg)
+
+        self._btn_export_fb = QPushButton("Ekspor Feedback Summary CSV", self)
+        self._btn_export_fb.clicked.connect(self._on_export_feedback_csv)
+        export_row.addWidget(self._btn_export_fb)
+
+        export_row.addStretch(1)
+
+        close_btn = QPushButton("Tutup", self)
+        close_btn.clicked.connect(self.accept)
+        export_row.addWidget(close_btn)
+        root.addLayout(export_row)
+
+        self._export_status_label = QLabel(
+            "Ekspor monitoring hanya berisi metadata lokal (tanpa isi jurnal/chat) dan tidak diunggah otomatis.",
+            self,
+        )
+        self._export_status_label.setObjectName("mutedHint")
+        self._export_status_label.setWordWrap(True)
+        self._export_status_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        root.addWidget(self._export_status_label)
+
+    def _add_metric_card(
+        self,
+        grid: QGridLayout,
+        row: int,
+        col: int,
+        caption: str,
+    ) -> QLabel:
+        card = QFrame(self)
+        card.setObjectName("card")
+        vbox = QVBoxLayout(card)
+        vbox.setContentsMargins(10, 8, 10, 8)
+        vbox.setSpacing(3)
+
+        cap_lbl = QLabel(caption, card)
+        cap_lbl.setObjectName("metricCaption")
+        vbox.addWidget(cap_lbl)
+
+        val_lbl = QLabel("—", card)
+        val_lbl.setObjectName("metricValue")
+        val_lbl.setWordWrap(True)
+        vbox.addWidget(val_lbl)
+
+        grid.addWidget(card, row, col)
+        return val_lbl
+
+    def current_time_filter(self) -> TimeFilter:
+        raw = str(self._filter_combo.currentData() or TimeFilter.ALL_TIME.value)
+        return TimeFilter(raw)
+
+    def show_notification(self, message: str) -> None:
+        cleaned = (message or "").strip()
+        self._alert_label.setText(cleaned)
+        self._alert_frame.setVisible(bool(cleaned))
+
+    def set_switch_busy(self, busy: bool, status_text: str = "") -> None:
+        self._switch_btn.setEnabled(not busy)
+        self._unload_btn.setEnabled(not busy)
+        self._model_selector.setEnabled(not busy)
+        if status_text:
+            self.show_notification(status_text)
+
+    def handle_switch_completed(self, result: SwitchResult) -> None:
+        self.set_switch_busy(False)
+        if result.success:
+            self.show_notification(result.message)
+        else:
+            detail = f"{result.message} ({result.error})" if result.error else result.message
+            self.show_notification(detail)
+        self.refresh_dashboard()
+
+    def refresh_dashboard(self) -> None:
+        tf = self.current_time_filter()
+        loader_status = self._model_loader.status_summary()
+        active_model = self._registry.get_active_model()
+
+        snap = measure_memory_snapshot(
+            torch_module=getattr(self._model_loader, "_injected_torch", None),
+            allow_import=False,
+        )
+        summary = self._monitor.get_dashboard_metrics(
+            time_filter=tf,
+            active_model=active_model,
+            loader_state=str(loader_status.get("state", "unloaded")),
+            loader_last_error=loader_status.get("last_error"),
+            memory_snapshot=snap,
+        )
+        self._last_summary = summary
+
+        # 1 & 2. Active model & loader status
+        if summary.active_model is not None:
+            m = summary.active_model
+            adapter_info = (
+                f"Adapter: {m.adapter_path} (SHA-256: {m.adapter_sha256[:12]}...)"
+                if m.adapter_path and m.adapter_sha256
+                else (
+                    f"Adapter: {m.adapter_path} (file lokal belum tersedia)"
+                    if m.adapter_path
+                    else "Base model tanpa adapter LoRA"
+                )
+            )
+            self._active_model_label.setText(
+                f"{m.display_name}  [{m.model_id}]  ·  Stage: {m.training_stage}\n"
+                f"Base: {m.base_model}  ·  {adapter_info}"
+            )
+        else:
+            self._active_model_label.setText("Belum ada model aktif terdaftar.")
+
+        err_suffix = (
+            f" · Error terakhir: {summary.loader_last_error}"
+            if summary.loader_last_error
+            else ""
+        )
+        self._loader_status_label.setText(
+            f"Status loader: {summary.loader_state.upper()}  ·  "
+            f"Privacy mode: {'AKTIF (metadata-only)' if summary.privacy_mode else 'NONAKTIF'}"
+            f"{err_suffix}"
+        )
+
+        # Populate model selector dropdown
+        self._model_selector.blockSignals(True)
+        prev_selected = self._model_selector.currentData()
+        self._model_selector.clear()
+        models = self._registry.list_models()
+        selected_idx = 0
+        for idx, mv in enumerate(models):
+            avail, avail_note = resolve_adapter_availability(
+                mv, project_root=self._registry.project_root
+            )
+            marker = "[AKTIF] " if mv.active_status else ""
+            avail_tag = "" if avail else " (adapter belum ada)"
+            self._model_selector.addItem(
+                f"{marker}{mv.display_name} — {mv.model_id}{avail_tag}",
+                mv.model_id,
+            )
+            self._model_selector.setItemData(
+                idx, f"{avail_note}\n{mv.notes}", Qt.ItemDataRole.ToolTipRole
+            )
+            if prev_selected and mv.model_id == prev_selected:
+                selected_idx = idx
+            elif not prev_selected and mv.active_status:
+                selected_idx = idx
+        if self._model_selector.count() > 0:
+            self._model_selector.setCurrentIndex(selected_idx)
+        self._model_selector.blockSignals(False)
+
+        # 3-6. Inference metrics (separate)
+        self._lbl_total_inf.setText(str(summary.total_inferences))
+        self._lbl_success_err.setText(
+            f"{summary.successful_inferences} sukses / {summary.error_count} error"
+        )
+        self._lbl_avg_lat.setText(_fmt_num(summary.avg_latency_ms, " ms", digits=0))
+        self._lbl_avg_tps.setText(_fmt_num(summary.avg_tokens_per_second, " tok/s", digits=1))
+
+        # 7 & 8. Hardware VRAM & RAM
+        if summary.cuda_available:
+            self._lbl_vram.setText(
+                f"{_fmt_num(summary.vram_allocated_mb, '', 0)} / "
+                f"{_fmt_num(summary.vram_free_mb, ' MiB', 0)}"
+            )
+        else:
+            self._lbl_vram.setText("CUDA tidak tersedia")
+
+        if summary.ram_available_mb is not None and summary.ram_total_mb is not None:
+            self._lbl_ram.setText(
+                f"{summary.ram_available_mb / 1024.0:.2f} / "
+                f"{summary.ram_total_mb / 1024.0:.2f} GB"
+            )
+        else:
+            self._lbl_ram.setText("Tidak tersedia")
+
+        # 9 & 10. Explicit feedback metrics with explicit denominator
+        self._lbl_fb_counts.setText(
+            f"+{summary.positive_feedback_count} / -{summary.negative_feedback_count}"
+        )
+        if summary.positive_feedback_pct is not None:
+            self._lbl_fb_pct.setText(
+                f"{summary.positive_feedback_pct:.1f}% "
+                f"({summary.positive_feedback_count}/{summary.total_explicit_feedback_count})"
+            )
+        else:
+            self._lbl_fb_pct.setText("Belum ada (0/0)")
+
+        self._fb_note_label.setText(
+            f"{summary.positive_feedback_note} "
+            "Model eksperimental (M1/M2-A/M2-B) belum tervalidasi untuk penggunaan klinis."
+        )
+
+        # 11. Recent inference table
+        self._recent_table.setRowCount(0)
+        if not summary.recent_inferences:
+            self._recent_table.setRowCount(1)
+            empty_item = QTableWidgetItem("Belum ada riwayat inference pada rentang waktu ini.")
+            self._recent_table.setItem(0, 0, empty_item)
+            self._recent_table.setSpan(0, 0, 1, 7)
+        else:
+            self._recent_table.setRowCount(len(summary.recent_inferences))
+            for r_idx, rec in enumerate(summary.recent_inferences):
+                self._recent_table.setItem(r_idx, 0, QTableWidgetItem(rec.timestamp[:19]))
+                self._recent_table.setItem(r_idx, 1, QTableWidgetItem(rec.request_id[:8]))
+                self._recent_table.setItem(r_idx, 2, QTableWidgetItem(rec.model_id))
+                self._recent_table.setItem(r_idx, 3, QTableWidgetItem(rec.inference_status))
+                self._recent_table.setItem(
+                    r_idx, 4, QTableWidgetItem(f"{rec.latency_ms:.0f} ms")
+                )
+                self._recent_table.setItem(
+                    r_idx,
+                    5,
+                    QTableWidgetItem(
+                        f"{rec.tokens_per_second:.1f}"
+                        if rec.tokens_per_second is not None
+                        else "—"
+                    ),
+                )
+                dev_err = (
+                    f"{rec.device} ({rec.error_type})" if rec.error_type else rec.device
+                )
+                self._recent_table.setItem(r_idx, 6, QTableWidgetItem(dev_err))
+
+        # 12. Model usage & switch history
+        self._history_list.clear()
+        if not summary.model_usage_history and not summary.recent_switch_events:
+            self._history_list.addItem(
+                QListWidgetItem("Belum ada riwayat penggunaan atau perpindahan model.")
+            )
+        else:
+            for u in summary.model_usage_history:
+                lat_str = _fmt_num(u.avg_latency_ms, " ms", 0)
+                self._history_list.addItem(
+                    QListWidgetItem(
+                        f"[DIPAKAI] {u.display_name} ({u.model_id}) · "
+                        f"total={u.total_inferences}, sukses={u.success_count}, "
+                        f"error={u.error_count}, avg_lat={lat_str}, terakhir={(u.last_used_timestamp or '—')[:19]}"
+                    )
+                )
+            for ev in summary.recent_switch_events[:8]:
+                self._history_list.addItem(
+                    QListWidgetItem(
+                        f"[SWITCH:{ev.status.upper()}] {ev.timestamp[:19]} · "
+                        f"{ev.from_model_id or 'none'} -> {ev.to_model_id} · {ev.reason}"
+                    )
+                )
+
+    def _on_click_switch(self) -> None:
+        target_id = str(self._model_selector.currentData() or "").strip()
+        if not target_id:
+            return
+        if self._on_switch_requested is not None:
+            self.set_switch_busy(
+                True, f"Sedang melepas model lama dan memuat '{target_id}'..."
+            )
+            self._on_switch_requested(target_id)
+        else:
+            self.show_notification("Controller penggantian model belum terhubung.")
+
+    def _on_click_unload(self) -> None:
+        if self._on_unload_requested is not None:
+            self._on_unload_requested()
+            self.show_notification("Permintaan melepas model (VRAM) telah dikirim.")
+        else:
+            self._model_loader.unload()
+            self.refresh_dashboard()
+
+    def _on_export_inference_csv(self) -> None:
+        path = self._monitor.export_inference_metrics_csv(
+            time_filter=self.current_time_filter()
+        )
+        self._export_status_label.setText(
+            f"Inference metrics CSV diekspor (metadata saja, lokal): {path}"
+        )
+
+    def _on_export_registry_json(self) -> None:
+        path = self._monitor.export_model_registry_json()
+        self._export_status_label.setText(
+            f"Model registry JSON diekspor (lokal): {path}"
+        )
+
+    def _on_export_feedback_csv(self) -> None:
+        path = self._monitor.export_feedback_summary_csv(
+            time_filter=self.current_time_filter()
+        )
+        self._export_status_label.setText(
+            f"Feedback summary CSV diekspor (metadata saja, lokal): {path}"
+        )

@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
+SAFETY_POLICY_VERSION: str = "cassandra-safety-nonclinical-v1"
+
 
 class RiskLevel(str, Enum):
     """Conservative input safety classification levels."""

@@ -41,15 +41,20 @@ from core.inference import (
     InferenceResult,
 )
 from core.model_loader import (
+    AdapterLoadError,
     CudaUnavailableError,
     ModelLoaderError,
     ModelOOMError,
+    SwitchResult,
     get_shared_model_loader,
     reset_shared_model_loader,
 )
+from core.model_monitor import ModelMonitor
+from core.model_registry import ModelRegistry, ModelVersion
 from desktop.ui.chat_panel import ChatPanel
 from desktop.ui.feedback_dialog import CorrectionDialog, ExperienceReviewDialog
 from desktop.ui.floating_widget import FloatingWidget, WindowMode
+from desktop.ui.monitoring_dialog import ModelMonitoringDialog
 
 logger = logging.getLogger("cassandra.desktop")
 
@@ -81,6 +86,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enable_thinking": False,
         "local_files_only": False,
         "lazy_load": True,
+    },
+    "model_registry": {
+        "default_active_model_id": "base-qwen3-0.6b",
+        "fallback_model_id": "base-qwen3-0.6b",
+        "min_free_ram_mb": 512,
+        "min_free_vram_mb": 1600,
+        "registered_models": [],
+    },
+    "monitoring": {
+        "privacy_mode": True,
+        "store_raw_debug_content": False,
+        "monitoring_export_dir": "data/monitoring",
     },
     "inference": {
         "max_prompt_tokens": 2048,
@@ -117,6 +134,7 @@ class InferenceWorker(QObject):
     generation_failed = Signal(str)
     preload_finished = Signal(bool, str)
     unload_finished = Signal()
+    switch_finished = Signal(object)
 
     def __init__(
         self,
@@ -147,15 +165,25 @@ class InferenceWorker(QObject):
                 return
 
             if not was_loaded and self._engine.model_loader.is_loaded:
+                active_id = getattr(
+                    self._engine.model_loader,
+                    "active_model_id",
+                    self._engine.model_loader.model_id,
+                )
                 self.model_state_changed.emit(
                     True,
-                    f"Siap · {self._engine.model_loader.model_id} aktif (CUDA)",
+                    f"Siap · {active_id} aktif (CUDA)",
                 )
             self.generation_finished.emit(result)
 
         except InferenceCancelledError:
             logger.info("Background inference cancelled cleanly.")
-        except (CudaUnavailableError, ModelOOMError, InferenceOOMError) as exc:
+        except (
+            CudaUnavailableError,
+            ModelOOMError,
+            AdapterLoadError,
+            InferenceOOMError,
+        ) as exc:
             self.generation_failed.emit(str(exc))
         except (ModelLoaderError, InferenceError, ValueError) as exc:
             self.generation_failed.emit(str(exc))
@@ -171,11 +199,16 @@ class InferenceWorker(QObject):
         if self._cancel_event.is_set():
             return
         try:
-            self._emit_status("Memuat model lokal Qwen3-0.6B...")
+            active_id = getattr(
+                self._engine.model_loader,
+                "active_model_id",
+                self._engine.model_loader.model_id,
+            )
+            self._emit_status(f"Memuat model lokal {active_id}...")
             self._engine.model_loader.load()
             if self._cancel_event.is_set():
                 return
-            detail = f"Siap · {self._engine.model_loader.model_id} aktif (CUDA)"
+            detail = f"Siap · {active_id} aktif (CUDA)"
             self.model_state_changed.emit(True, detail)
             self.preload_finished.emit(True, detail)
         except Exception as exc:
@@ -190,6 +223,40 @@ class InferenceWorker(QObject):
             self.model_state_changed.emit(False, "Siap · Model dilepas (lazy)")
             self.unload_finished.emit()
 
+    @Slot(object, object)
+    def run_switch_model(
+        self,
+        target_version: object,
+        fallback_version: object,
+    ) -> None:
+        """Safely unload previous model and load target model off the GUI thread."""
+        if self._cancel_event.is_set():
+            return
+        if not isinstance(target_version, ModelVersion):
+            return
+        fb = fallback_version if isinstance(fallback_version, ModelVersion) else None
+        self._emit_status(f"Melepas model lama & memuat {target_version.model_id}...")
+        result = self._engine.model_loader.switch_model(
+            target_model_id=target_version.model_id,
+            target_base_model=target_version.base_model,
+            target_adapter_path=target_version.adapter_path,
+            target_adapter_sha256=target_version.adapter_sha256,
+            fallback_model_id=fb.model_id if fb else None,
+            fallback_base_model=fb.base_model if fb else None,
+            fallback_adapter_path=fb.adapter_path if fb else None,
+            fallback_adapter_sha256=fb.adapter_sha256 if fb else None,
+            load_now=True,
+        )
+        if result.loaded_now:
+            self.model_state_changed.emit(
+                True, f"Siap · {result.active_model_id} aktif (CUDA)"
+            )
+        else:
+            self.model_state_changed.emit(
+                False, f"Siap · {result.active_model_id} (belum dimuat)"
+            )
+        self.switch_finished.emit(result)
+
     def _emit_status(self, message: str) -> None:
         if not self._cancel_event.is_set():
             self.status_updated.emit(message)
@@ -201,22 +268,29 @@ class ChatSessionController(QObject):
     _trigger_generate = Signal(str, list)
     _trigger_preload = Signal()
     _trigger_unload = Signal()
+    _trigger_switch = Signal(object, object)
 
     turn_completed = Signal(object)
     turn_failed = Signal(str)
+    model_switched = Signal(object)
 
     def __init__(
         self,
         chat_panel: ChatPanel,
         engine: InferenceEngine,
+        registry: Optional[ModelRegistry] = None,
+        config: Optional[dict[str, Any]] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._chat_panel = chat_panel
         self._engine = engine
+        self._registry = registry
+        self._config = config or {}
         self._cancel_event = threading.Event()
         self._shutting_down = False
         self._busy = False
+        self._pending_switch_target: Optional[str] = None
 
         self._thread = QThread(self)
         self._thread.setObjectName("CassandraInferenceThread")
@@ -235,6 +309,9 @@ class ChatSessionController(QObject):
         )
         self._trigger_unload.connect(
             self._worker.run_unload, Qt.ConnectionType.QueuedConnection
+        )
+        self._trigger_switch.connect(
+            self._worker.run_switch_model, Qt.ConnectionType.QueuedConnection
         )
 
         # Queued connections: Worker thread -> GUI thread
@@ -255,6 +332,9 @@ class ChatSessionController(QObject):
         )
         self._worker.unload_finished.connect(
             self._on_unload_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.switch_finished.connect(
+            self._on_switch_finished, Qt.ConnectionType.QueuedConnection
         )
 
         # Bind UI submissions
@@ -297,6 +377,26 @@ class ChatSessionController(QObject):
         self._chat_panel.set_loading(True, "Melepas model & membebaskan VRAM...")
         self._trigger_unload.emit()
 
+    def request_switch_model(self, target_model_id: str) -> None:
+        """Safely switch active model on the background QThread with fallback."""
+        if self._shutting_down or self._busy or self._registry is None:
+            return
+        target = self._registry.get_model(target_model_id)
+        if target is None:
+            self._chat_panel.set_error(
+                f"Model '{target_model_id}' tidak ditemukan di registry."
+            )
+            return
+        fallback = self._registry.get_fallback_model(self._config)
+        self._busy = True
+        self._pending_switch_target = target.model_id
+        self._cancel_event.clear()
+        self._chat_panel.set_error(None)
+        self._chat_panel.set_loading(
+            True, f"Mengganti model ke {target.display_name}..."
+        )
+        self._trigger_switch.emit(target, fallback)
+
     @Slot(str)
     def _on_status_updated(self, message: str) -> None:
         if self._shutting_down:
@@ -318,11 +418,17 @@ class ChatSessionController(QObject):
 
         if isinstance(result, InferenceResult):
             if result.used_model:
-                meta = f"{result.latency_ms / 1000.0:.2f} dtk · {result.generated_tokens} token"
+                meta = (
+                    f"{result.model_id} · {result.latency_ms / 1000.0:.2f} dtk · "
+                    f"{result.generated_tokens} token"
+                )
             else:
-                meta = "Dukungan keamanan lokal"
+                meta = f"Dukungan keamanan lokal · {result.model_id}"
             self._chat_panel.add_assistant_message(
-                result.response_text, meta_text=meta
+                result.response_text,
+                meta_text=meta,
+                request_id=result.request_id,
+                model_id=result.model_id,
             )
             self._chat_panel.set_loading(False)
             self.turn_completed.emit(result)
@@ -354,6 +460,43 @@ class ChatSessionController(QObject):
         if self._shutting_down:
             return
         self._chat_panel.set_loading(False)
+
+    @Slot(object)
+    def _on_switch_finished(self, result: object) -> None:
+        self._busy = False
+        target_id = self._pending_switch_target
+        self._pending_switch_target = None
+        if self._shutting_down:
+            return
+
+        self._chat_panel.set_loading(False)
+        if isinstance(result, SwitchResult):
+            if self._registry is not None:
+                try:
+                    if self._registry.get_model(result.active_model_id) is not None:
+                        self._registry.set_active_model(result.active_model_id)
+                    status = (
+                        "switched"
+                        if result.success
+                        else ("fallback" if result.fell_back else "failed")
+                    )
+                    reason = result.error or result.message
+                    self._registry.record_switch_event(
+                        from_model_id=result.previous_model_id,
+                        to_model_id=target_id or result.active_model_id,
+                        status=status,
+                        reason=reason,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to audit model switch event: %s", exc)
+
+            if not result.success:
+                self._chat_panel.set_error(
+                    f"{result.message} ({result.error})"
+                    if result.error
+                    else result.message
+                )
+            self.model_switched.emit(result)
 
     def shutdown(self, timeout_ms: int = 8000, unload_model: bool = True) -> None:
         """Safely cancel pending work, stop the QThread, and release VRAM."""
@@ -405,8 +548,14 @@ class FeedbackUIController(QObject):
     def on_helpful(
         self, turn_id: str, user_message: str, assistant_response: str
     ) -> None:
+        meta = self._chat_panel.get_turn_metadata(turn_id)
         try:
-            self._collector.record_helpful(user_message, assistant_response)
+            self._collector.record_helpful(
+                user_message,
+                assistant_response,
+                request_id=meta.get("request_id"),
+                model_id=meta.get("model_id"),
+            )
             self._chat_panel.set_turn_feedback_badge(
                 turn_id, "Tersimpan lokal: Membantu (belum disetujui untuk latihan)"
             )
@@ -417,8 +566,14 @@ class FeedbackUIController(QObject):
     def on_not_helpful(
         self, turn_id: str, user_message: str, assistant_response: str
     ) -> None:
+        meta = self._chat_panel.get_turn_metadata(turn_id)
         try:
-            self._collector.record_not_helpful(user_message, assistant_response)
+            self._collector.record_not_helpful(
+                user_message,
+                assistant_response,
+                request_id=meta.get("request_id"),
+                model_id=meta.get("model_id"),
+            )
             self._chat_panel.set_turn_feedback_badge(
                 turn_id,
                 "Tersimpan lokal: Kurang membantu (tidak otomatis menjadi target SFT)",
@@ -438,6 +593,7 @@ class FeedbackUIController(QObject):
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        meta = self._chat_panel.get_turn_metadata(turn_id)
         try:
             approved = dialog.explicit_consent_and_approved
             self._collector.record_correction(
@@ -447,6 +603,8 @@ class FeedbackUIController(QObject):
                 preference_category=dialog.preference_category,
                 explicit_training_consent=approved,
                 approve_for_training=approved,
+                request_id=meta.get("request_id"),
+                model_id=meta.get("model_id"),
             )
             badge = (
                 "Koreksi tersimpan & disetujui untuk tinjauan ekspor"
@@ -469,6 +627,7 @@ class FeedbackUIController(QObject):
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        meta = self._chat_panel.get_turn_metadata(turn_id)
         try:
             approved = dialog.explicit_consent_and_approved
             self._collector.save_learning_example(
@@ -478,6 +637,8 @@ class FeedbackUIController(QObject):
                 preference_category=dialog.preference_category,
                 explicit_training_consent=approved,
                 approve_for_training=approved,
+                request_id=meta.get("request_id"),
+                model_id=meta.get("model_id"),
             )
             badge = (
                 "Disimpan sebagai contoh belajar (siap ditinjau sebelum ekspor)"
@@ -515,6 +676,8 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
         **DEFAULT_CONFIG,
         "window": dict(DEFAULT_CONFIG["window"]),
         "model": dict(DEFAULT_CONFIG["model"]),
+        "model_registry": dict(DEFAULT_CONFIG["model_registry"]),
+        "monitoring": dict(DEFAULT_CONFIG["monitoring"]),
         "inference": dict(DEFAULT_CONFIG["inference"]),
         "paths": dict(DEFAULT_CONFIG["paths"]),
     }
@@ -525,7 +688,14 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
-            nested_keys = ("window", "model", "inference", "paths")
+            nested_keys = (
+                "window",
+                "model",
+                "model_registry",
+                "monitoring",
+                "inference",
+                "paths",
+            )
             merged.update({k: v for k, v in raw.items() if k not in nested_keys})
             for key in nested_keys:
                 override = raw.get(key)
@@ -571,6 +741,7 @@ def create_tray_icon(
     icon: QIcon,
     controller: Optional[ChatSessionController] = None,
     feedback_controller: Optional[FeedbackUIController] = None,
+    open_monitoring_cb: Optional[Any] = None,
 ) -> Optional[QSystemTrayIcon]:
     """Create and wire Windows system tray controls if tray is available."""
     if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -611,6 +782,11 @@ def create_tray_icon(
         review_action = QAction("Tinjau & Ekspor Feedback", menu)
         review_action.triggered.connect(feedback_controller.open_review_dialog)
         menu.addAction(review_action)
+
+    if open_monitoring_cb is not None:
+        monitoring_action = QAction("Model Monitoring", menu)
+        monitoring_action.triggered.connect(open_monitoring_cb)
+        menu.addAction(monitoring_action)
 
     menu.addSeparator()
 
@@ -700,21 +876,53 @@ def main(argv: Optional[list[str]] = None) -> int:
     widget = FloatingWidget(config=config)
     widget.setWindowIcon(icon)
 
-    # Lazy local inference controller (does NOT load weights until first message or explicit preload)
-    model_loader = get_shared_model_loader(config)
-    engine = InferenceEngine.from_config(model_loader=model_loader, config=config)
-    controller = ChatSessionController(
-        chat_panel=widget.chat_panel,
-        engine=engine,
-        parent=widget,
-    )
-
-    # Local-first explicit feedback store & exporter (never auto-persists chats)
+    # Unified local SQLite store (data/cassandra.db): feedback, registry & monitoring
     data_dir = PROJECT_ROOT / str(config.get("paths", {}).get("data_dir", "data"))
     feedback_dir = PROJECT_ROOT / str(
         config.get("paths", {}).get("feedback_dir", "data/feedback")
     )
-    experience_store = ExperienceStore(db_path=data_dir / "cassandra.db")
+    monitoring_dir = PROJECT_ROOT / str(
+        config.get("monitoring", {}).get(
+            "monitoring_export_dir",
+            config.get("paths", {}).get("monitoring_dir", "data/monitoring"),
+        )
+    )
+    db_path = data_dir / "cassandra.db"
+
+    experience_store = ExperienceStore(db_path=db_path)
+    model_registry = ModelRegistry(db_path=db_path, project_root=PROJECT_ROOT)
+    model_registry.sync_from_config(config)
+    model_monitor = ModelMonitor(
+        db_path=db_path,
+        privacy_mode=bool(config.get("monitoring", {}).get("privacy_mode", True)),
+        default_export_dir=monitoring_dir,
+        registry=model_registry,
+    )
+
+    # Lazy local inference controller bound to active registered model (no eager GPU load)
+    model_loader = get_shared_model_loader(config)
+    active_model = model_registry.get_active_model()
+    if active_model is not None:
+        model_loader.configure_version(
+            registry_model_id=active_model.model_id,
+            base_model=active_model.base_model,
+            adapter_path=active_model.adapter_path,
+            adapter_sha256=active_model.adapter_sha256,
+        )
+
+    engine = InferenceEngine.from_config(
+        model_loader=model_loader,
+        config=config,
+        monitor=model_monitor,
+    )
+    controller = ChatSessionController(
+        chat_panel=widget.chat_panel,
+        engine=engine,
+        registry=model_registry,
+        config=config,
+        parent=widget,
+    )
+
     feedback_collector = FeedbackCollector(store=experience_store)
     dataset_builder = DatasetBuilder(
         store=experience_store,
@@ -727,6 +935,35 @@ def main(argv: Optional[list[str]] = None) -> int:
         parent=widget,
     )
 
+    active_monitor_dlg: list[Optional[ModelMonitoringDialog]] = [None]
+
+    def _open_monitoring_dialog() -> None:
+        if active_monitor_dlg[0] is not None and active_monitor_dlg[0].isVisible():
+            active_monitor_dlg[0].refresh_dashboard()
+            active_monitor_dlg[0].raise_()
+            active_monitor_dlg[0].activateWindow()
+            return
+        dlg = ModelMonitoringDialog(
+            monitor=model_monitor,
+            registry=model_registry,
+            model_loader=model_loader,
+            on_switch_requested=controller.request_switch_model,
+            on_unload_requested=controller.request_unload,
+            parent=widget,
+        )
+        controller.model_switched.connect(dlg.handle_switch_completed)
+        active_monitor_dlg[0] = dlg
+        try:
+            dlg.exec()
+        finally:
+            try:
+                controller.model_switched.disconnect(dlg.handle_switch_completed)
+            except (RuntimeError, TypeError):
+                pass
+            active_monitor_dlg[0] = None
+
+    widget.chat_panel.monitoring_requested.connect(_open_monitoring_dialog)
+
     tray: Optional[QSystemTrayIcon] = None
     if not args.no_tray:
         tray = create_tray_icon(
@@ -735,6 +972,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             icon=icon,
             controller=controller,
             feedback_controller=feedback_controller,
+            open_monitoring_cb=_open_monitoring_dialog,
         )
 
     smoke_exit_code = [0]

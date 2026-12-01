@@ -85,6 +85,7 @@ class ChatPanel(QWidget):
     correction_feedback_requested = Signal(str, str, str)
     save_learning_example_requested = Signal(str, str, str)
     review_feedback_requested = Signal()
+    monitoring_requested = Signal()
 
     def __init__(
         self,
@@ -108,6 +109,7 @@ class ChatPanel(QWidget):
         self._assistant_turn_ids: list[str] = []
         self._turn_feedback_badges: dict[str, QLabel] = {}
         self._turn_feedback_buttons: dict[str, dict[str, QPushButton]] = {}
+        self._turn_metadata: dict[str, dict[str, Optional[str]]] = {}
 
         self.setObjectName("chatPanel")
         self._build_ui()
@@ -289,6 +291,15 @@ class ChatPanel(QWidget):
         )
         self._footer_meta.setObjectName("footerMeta")
         footer_row.addWidget(self._footer_meta, 1)
+
+        self._monitoring_button = QPushButton("Monitoring", self)
+        self._monitoring_button.setObjectName("footerActionButton")
+        self._monitoring_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._monitoring_button.setToolTip(
+            "Buka Model Monitoring, status VRAM/RAM, ganti model, dan ekspor metadata"
+        )
+        self._monitoring_button.clicked.connect(self.monitoring_requested.emit)
+        footer_row.addWidget(self._monitoring_button)
 
         self._review_feedback_button = QPushButton("Feedback & Ekspor", self)
         self._review_feedback_button.setObjectName("footerActionButton")
@@ -581,6 +592,10 @@ class ChatPanel(QWidget):
         lbl = self._turn_feedback_badges.get(turn_id)
         return lbl.text() if lbl is not None else ""
 
+    def get_turn_metadata(self, turn_id: str) -> dict[str, Optional[str]]:
+        """Return request_id and model_id associated with an assistant turn."""
+        return dict(self._turn_metadata.get(turn_id, {"request_id": None, "model_id": None}))
+
     def set_turn_feedback_badge(self, turn_id: str, text: str) -> None:
         """Display an inline feedback status note on a specific assistant bubble."""
         lbl = self._turn_feedback_badges.get(turn_id)
@@ -755,15 +770,17 @@ class ChatPanel(QWidget):
         meta_text: Optional[str] = None,
         *,
         user_message: Optional[str] = None,
+        request_id: Optional[str] = None,
+        model_id: Optional[str] = None,
     ) -> Optional[str]:
-        """Append an assistant bubble with explicit feedback controls."""
+        """Append an assistant bubble with explicit feedback controls and provenance."""
         paired_user = (
             user_message.strip()
             if user_message is not None and user_message.strip()
             else self._latest_user_message()
         )
         self._history.append({"role": "assistant", "content": text})
-        return self._append_bubble(
+        turn_id = self._append_bubble(
             sender="CASSANDRA",
             text=text,
             is_user=False,
@@ -771,6 +788,12 @@ class ChatPanel(QWidget):
             paired_user_message=paired_user,
             show_feedback_controls=True,
         )
+        if turn_id is not None:
+            self._turn_metadata[turn_id] = {
+                "request_id": (request_id or "").strip() or None,
+                "model_id": (model_id or "").strip() or None,
+            }
+        return turn_id
 
     def rollback_last_unanswered_user_turn(self) -> None:
         """Remove the last user entry from context history if generation failed."""

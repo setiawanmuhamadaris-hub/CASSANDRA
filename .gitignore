@@ -29,6 +29,7 @@ data/evaluations/*
 *.sqlite3
 data/cassandra.db*
 data/feedback/exports/
+data/monitoring/
 
 # Large local model weights & adapter checkpoints
 models/base/*

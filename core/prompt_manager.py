@@ -14,6 +14,8 @@ from typing import Any, Optional, Sequence
 
 from core.safety import SafetyGuard
 
+PROMPT_VERSION: str = "cassandra-id-qwen3-v1"
+
 DEFAULT_PERSONA_INSTRUCTIONS_ID: str = (
     "Kamu adalah CASSANDRA, pendamping refleksi harian dan kesejahteraan "
     "emosional pribadi berbahasa Indonesia.\n"

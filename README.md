@@ -25,10 +25,14 @@ CASSANDRA/
 │   │   └── journal_panel.py           # Planned (future milestone)
 │   └── assets/
 ├── core/
-│   ├── model_loader.py                # Lazy single-instance Qwen3-0.6B CUDA FP16 loader & unload
+│   ├── model_loader.py                # Lazy single-instance Qwen3-0.6B + optional LoRA loader & safe fallback switching
+│   ├── model_registry.py              # SQLite model/adapter registry, SHA-256 hashing, switch audit & JSON export
+│   ├── model_monitor.py               # Metadata-only inference logging, time-filtered metrics & local CSV/JSON exports
 │   ├── prompt_manager.py              # Indonesian system prompt, Qwen3 non-thinking template, 2048-tok bound
 │   ├── safety.py                      # Non-clinical boundaries, post-output checks, conservative crisis response
-│   └── inference.py                   # Thread-safe local generation + latency/VRAM metrics
+│   └── inference.py                   # Thread-safe local generation with request_id & fail-safe monitoring
+├── docs/
+│   └── M4_MODEL_MONITORING.md         # M4 schema, adapter config, dashboard guide, export & privacy boundaries
 ├── continual_learning/
 │   ├── experience_store.py            # Local SQLite store (data/cassandra.db) with migrations & transactions
 │   ├── feedback_collector.py          # Explicit opt-in feedback, correction, preference & approval policy
@@ -66,8 +70,13 @@ CASSANDRA/
 
 > **Local Storage Security Note:** `data/cassandra.db` is a standard local SQLite database and is **not encrypted at rest by default**. Protect your Windows user account with a strong password/PIN and enable disk encryption (such as BitLocker). Conservative sensitive-information warnings before export do not guarantee complete PII detection—always review candidate examples manually.
 
-### Not Yet Implemented (Planned for Milestone 4+)
-- Kaggle LoRA fine-tuning ingestion of user-exported JSONL, continual learning replay pipeline, adapter evaluation gating, and local versioned Adapter Manager.
+### Milestone 4 — Personal Local Alpha & Model Monitoring (Done)
+- **Model Registry ([core/model_registry.py](core/model_registry.py)):** Tracks base (`base-qwen3-0.6b`) and configurable experimental LoRA candidates (`m1-bootstrap-lora`, `m2a-naive-lora`, `m2b-replay-lora`) inside `data/cassandra.db` with deterministic adapter SHA-256 hashing and switch audit history. Base `Qwen3-0.6B` remains the stable default/fallback.
+- **Privacy-First Model Monitoring ([core/model_monitor.py](core/model_monitor.py)):** Logs metadata-only inference telemetry (`request_id`, `model_id`, `latency_ms`, `tokens/sec`, `VRAM`, `RAM`, `error_type`) without storing raw prompts/responses/journals, links explicit user feedback to `(request_id, model_id)`, and exposes local metadata exports (Inference CSV, Registry JSON, Feedback Summary CSV) under `data/monitoring/`.
+- **Monitoring Dashboard & Safe Model Switching ([desktop/ui/monitoring_dialog.py](desktop/ui/monitoring_dialog.py)):** Dark-mode dashboard with 4 time-window filters (`24h`, `7d`, `30d`, `All time`), separate transparent metrics (no composite quality score), single-model VRAM unload-before-switch with automatic fallback on adapter errors. See [docs/M4_MODEL_MONITORING.md](docs/M4_MODEL_MONITORING.md).
+
+### Not Yet Implemented (Planned for Future Milestones)
+- Automated Kaggle ingestion of user-exported JSONL and multi-session continual learning adapter evaluation loop.
 
 ---
 

@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "cassandra.db"
 CURRENT_SCHEMA_VERSION = 1
+CURRENT_MONITORING_SCHEMA_VERSION = 1
 
 
 class FeedbackType(str, Enum):
@@ -101,6 +102,8 @@ class FeedbackRecord:
     explicit_training_consent: bool
     training_approved: bool
     exported_status: str
+    request_id: Optional[str] = None
+    model_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -264,6 +267,121 @@ class ExperienceStore:
                     self._db_path.name,
                 )
 
+            # Non-destructive Milestone 4 monitoring & model registry migration
+            self._apply_monitoring_migrations(conn)
+
+    @staticmethod
+    def _apply_monitoring_migrations(conn: sqlite3.Connection) -> None:
+        """Apply non-destructive M4 monitoring & model registry tables/columns."""
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS monitoring_schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) AS v FROM monitoring_schema_migrations"
+        ).fetchone()
+        mon_ver = int(row["v"]) if row is not None else 0
+        if mon_ver >= CURRENT_MONITORING_SCHEMA_VERSION:
+            return
+
+        # Non-destructively link feedback_records to request_id and model_id
+        existing_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(feedback_records)").fetchall()
+        }
+        if "request_id" not in existing_cols:
+            conn.execute("ALTER TABLE feedback_records ADD COLUMN request_id TEXT")
+        if "model_id" not in existing_cols:
+            conn.execute("ALTER TABLE feedback_records ADD COLUMN model_id TEXT")
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_feedback_request_model
+            ON feedback_records (model_id, request_id)
+            """
+        )
+
+        # Model registry table (base + LoRA adapter versions)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS model_registry (
+                model_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                base_model TEXT NOT NULL,
+                base_model_revision TEXT,
+                adapter_path TEXT,
+                adapter_sha256 TEXT,
+                training_stage TEXT NOT NULL DEFAULT 'base',
+                parent_model_id TEXT,
+                registration_timestamp TEXT NOT NULL,
+                evaluation_report_path TEXT,
+                active_status INTEGER NOT NULL DEFAULT 0
+                    CHECK(active_status IN (0, 1)),
+                notes TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+
+        # Metadata-only inference logs (NO raw prompt, response, or journal columns)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS inference_logs (
+                request_id TEXT PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                adapter_sha256 TEXT,
+                prompt_version TEXT NOT NULL,
+                safety_policy_version TEXT NOT NULL,
+                device TEXT NOT NULL,
+                inference_status TEXT NOT NULL
+                    CHECK(inference_status IN ('success', 'safety_intercepted', 'error', 'cancelled')),
+                latency_ms REAL NOT NULL DEFAULT 0.0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                tokens_per_second REAL,
+                peak_vram_mb REAL,
+                available_system_ram_mb REAL,
+                error_type TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_inference_logs_timestamp
+            ON inference_logs (timestamp)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_inference_logs_model_ts
+            ON inference_logs (model_id, timestamp)
+            """
+        )
+
+        # Audit trail for model switches and fallback recovery
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS model_switch_events (
+                event_id TEXT PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                from_model_id TEXT,
+                to_model_id TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK(status IN ('switched', 'fallback', 'failed')),
+                reason TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+
+        conn.execute(
+            "INSERT INTO monitoring_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (CURRENT_MONITORING_SCHEMA_VERSION, utc_now_iso()),
+        )
+        logger.info("Applied non-destructive M4 monitoring SQLite migration v1.")
+
     @staticmethod
     def _apply_migration_v1(conn: sqlite3.Connection) -> None:
         """Schema v1: feedback_records, user_preferences, dataset_exports."""
@@ -340,8 +458,27 @@ class ExperienceStore:
             ).fetchone()
             return int(row["v"]) if row is not None else 0
 
+    def get_monitoring_schema_version(self) -> int:
+        """Return currently applied M4 monitoring migration version."""
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM monitoring_schema_migrations"
+            ).fetchone()
+            return int(row["v"]) if row is not None else 0
+
     @staticmethod
     def _row_to_feedback(row: sqlite3.Row) -> FeedbackRecord:
+        keys = set(row.keys())
+        req_id = (
+            str(row["request_id"])
+            if "request_id" in keys and row["request_id"] is not None
+            else None
+        )
+        mod_id = (
+            str(row["model_id"])
+            if "model_id" in keys and row["model_id"] is not None
+            else None
+        )
         return FeedbackRecord(
             feedback_id=str(row["feedback_id"]),
             timestamp=str(row["timestamp"]),
@@ -363,6 +500,8 @@ class ExperienceStore:
             explicit_training_consent=bool(row["explicit_training_consent"]),
             training_approved=bool(row["training_approved"]),
             exported_status=str(row["exported_status"]),
+            request_id=req_id,
+            model_id=mod_id,
         )
 
     @staticmethod
@@ -406,6 +545,8 @@ class ExperienceStore:
         exported_status: ExportStatus | str = ExportStatus.NOT_EXPORTED,
         feedback_id: Optional[str] = None,
         timestamp: Optional[str] = None,
+        request_id: Optional[str] = None,
+        model_id: Optional[str] = None,
     ) -> FeedbackRecord:
         """Insert a validated explicit feedback record into SQLite."""
         clean_session = (session_id or "").strip()
@@ -463,6 +604,8 @@ class ExperienceStore:
 
         rec_id = (feedback_id or "").strip() or str(uuid.uuid4())
         ts = (timestamp or "").strip() or utc_now_iso()
+        clean_req_id = (request_id or "").strip() or None
+        clean_model_id = (model_id or "").strip() or None
         inter_hash = compute_interaction_fingerprint(
             clean_session, clean_user, clean_assistant
         )
@@ -488,8 +631,10 @@ class ExperienceStore:
                         training_approved,
                         exported_status,
                         interaction_hash,
-                        submission_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        submission_hash,
+                        request_id,
+                        model_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         rec_id,
@@ -506,6 +651,8 @@ class ExperienceStore:
                         exp_status,
                         inter_hash,
                         sub_hash,
+                        clean_req_id,
+                        clean_model_id,
                     ),
                 )
         except sqlite3.IntegrityError as exc:
@@ -611,6 +758,8 @@ class ExperienceStore:
         explicit_training_consent: Optional[bool] = None,
         training_approved: Optional[bool] = None,
         exported_status: Optional[ExportStatus | str] = None,
+        request_id: Optional[str] = None,
+        model_id: Optional[str] = None,
     ) -> FeedbackRecord:
         """Update an existing feedback record while enforcing policy invariants."""
         existing = self.get_feedback(feedback_id)
@@ -687,6 +836,16 @@ class ExperienceStore:
             new_type,
             new_preferred,
         )
+        new_req_id = (
+            request_id.strip() or None
+            if request_id is not None
+            else existing.request_id
+        )
+        new_model_id = (
+            model_id.strip() or None
+            if model_id is not None
+            else existing.model_id
+        )
 
         try:
             with self._transaction() as conn:
@@ -700,7 +859,9 @@ class ExperienceStore:
                         explicit_training_consent = ?,
                         training_approved = ?,
                         exported_status = ?,
-                        submission_hash = ?
+                        submission_hash = ?,
+                        request_id = ?,
+                        model_id = ?
                     WHERE feedback_id = ?
                     """,
                     (
@@ -712,6 +873,8 @@ class ExperienceStore:
                         1 if new_approved else 0,
                         new_exported,
                         new_sub_hash,
+                        new_req_id,
+                        new_model_id,
                         feedback_id,
                     ),
                 )

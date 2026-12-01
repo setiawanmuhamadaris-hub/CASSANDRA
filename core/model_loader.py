@@ -12,6 +12,7 @@ import gc
 import inspect
 import logging
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -45,6 +46,23 @@ class CudaUnavailableError(ModelLoaderError):
 
 class ModelOOMError(ModelLoaderError):
     """Raised when loading the model exceeds available GPU VRAM."""
+
+
+class AdapterLoadError(ModelLoaderError):
+    """Raised when loading a configured LoRA adapter fails."""
+
+
+@dataclass(frozen=True)
+class SwitchResult:
+    """Outcome of a single-model switch operation with automatic fallback."""
+
+    success: bool
+    active_model_id: str
+    previous_model_id: str
+    fell_back: bool
+    loaded_now: bool
+    message: str
+    error: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -104,7 +122,11 @@ def _measure_windows_ram_mb() -> tuple[Optional[float], Optional[float], Optiona
         return None, None, None
 
 
-def measure_memory_snapshot(torch_module: Any = None) -> MemorySnapshot:
+def measure_memory_snapshot(
+    torch_module: Any = None,
+    *,
+    allow_import: bool = True,
+) -> MemorySnapshot:
     """Capture actual RAM and CUDA VRAM measurements (never estimates)."""
     ram_total, ram_avail, ram_used = _measure_windows_ram_mb()
 
@@ -115,12 +137,14 @@ def measure_memory_snapshot(torch_module: Any = None) -> MemorySnapshot:
     vram_peak = None
 
     if torch_module is None:
-        try:
-            import torch as _torch
+        torch_module = sys.modules.get("torch")
+        if torch_module is None and allow_import:
+            try:
+                import torch as _torch
 
-            torch_module = _torch
-        except ImportError:
-            torch_module = None
+                torch_module = _torch
+            except ImportError:
+                torch_module = None
 
     if torch_module is not None and hasattr(torch_module, "cuda"):
         try:
@@ -166,7 +190,7 @@ def _is_cuda_oom_exception(exc: BaseException, torch_module: Any = None) -> bool
 
 
 class ModelLoader:
-    """Thread-safe lazy singleton loader for local Qwen3-0.6B inference."""
+    """Thread-safe lazy singleton loader for local Qwen3-0.6B + optional LoRA adapter."""
 
     def __init__(
         self,
@@ -177,18 +201,38 @@ class ModelLoader:
         torch_module: Any = None,
         tokenizer_loader: Optional[Callable[..., Any]] = None,
         model_loader_fn: Optional[Callable[..., Any]] = None,
+        registry_model_id: Optional[str] = None,
+        adapter_path: Optional[str | Path] = None,
+        adapter_sha256: Optional[str] = None,
+        adapter_loader_fn: Optional[Callable[[Any, str], Any]] = None,
+        project_root: Optional[Path] = None,
+        min_free_ram_mb: float = 256.0,
+        min_free_vram_mb: float = 1400.0,
     ) -> None:
         self._model_id = model_id
+        self._registry_model_id: Optional[str] = (
+            (registry_model_id or "").strip() or None
+        )
+        self._adapter_path: Optional[str] = (
+            str(adapter_path).strip() if adapter_path is not None and str(adapter_path).strip() else None
+        )
+        self._adapter_sha256: Optional[str] = (
+            (adapter_sha256 or "").strip() or None
+        )
+        self._project_root = project_root or Path(__file__).resolve().parent.parent
         self._hf_cache_dir = Path(hf_cache_dir)
         self._dtype_name = dtype_name.lower()
         self._local_files_only = bool(local_files_only)
+        self._min_free_ram_mb = float(min_free_ram_mb)
+        self._min_free_vram_mb = float(min_free_vram_mb)
 
         # Optional test-injection hooks
         self._injected_torch = torch_module
         self._tokenizer_loader = tokenizer_loader
         self._model_loader_fn = model_loader_fn
+        self._adapter_loader_fn = adapter_loader_fn
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._state: ModelState = ModelState.UNLOADED
         self._model: Any = None
         self._tokenizer: Any = None
@@ -202,6 +246,7 @@ class ModelLoader:
         """Instantiate ModelLoader from app_config.json dictionary."""
         cfg = config or {}
         model_cfg = cfg.get("model", {})
+        reg_cfg = cfg.get("model_registry", {})
         paths_cfg = cfg.get("paths", {})
         return cls(
             model_id=str(model_cfg.get("model_id", DEFAULT_MODEL_ID)),
@@ -210,11 +255,46 @@ class ModelLoader:
             ),
             dtype_name=str(model_cfg.get("dtype", DEFAULT_DTYPE)),
             local_files_only=bool(model_cfg.get("local_files_only", False)),
+            min_free_ram_mb=float(reg_cfg.get("min_free_ram_mb", 256.0)),
+            min_free_vram_mb=float(reg_cfg.get("min_free_vram_mb", 1400.0)),
         )
 
     @property
     def model_id(self) -> str:
+        """Base Hugging Face model identifier (preserved for M2 compatibility)."""
         return self._model_id
+
+    @property
+    def active_model_id(self) -> str:
+        """Registry model_id if configured, otherwise base model_id."""
+        return self._registry_model_id or self._model_id
+
+    @property
+    def adapter_path(self) -> Optional[str]:
+        return self._adapter_path
+
+    @property
+    def adapter_sha256(self) -> Optional[str]:
+        return self._adapter_sha256
+
+    def configure_version(
+        self,
+        *,
+        registry_model_id: str,
+        base_model: str,
+        adapter_path: Optional[str | Path] = None,
+        adapter_sha256: Optional[str] = None,
+    ) -> None:
+        """Configure active model spec lazily without loading weights yet."""
+        with self._lock:
+            self._registry_model_id = registry_model_id.strip()
+            self._model_id = base_model.strip()
+            self._adapter_path = (
+                str(adapter_path).strip()
+                if adapter_path is not None and str(adapter_path).strip()
+                else None
+            )
+            self._adapter_sha256 = (adapter_sha256 or "").strip() or None
 
     @property
     def hf_cache_dir(self) -> Path:
@@ -259,6 +339,9 @@ class ModelLoader:
             "state": self._state.value,
             "is_loaded": self.is_loaded,
             "model_id": self._model_id,
+            "active_model_id": self.active_model_id,
+            "adapter_path": self._adapter_path,
+            "adapter_sha256": self._adapter_sha256,
             "device": self._device,
             "dtype": self._dtype_name,
             "hf_cache_dir": str(self._hf_cache_dir),
@@ -427,6 +510,11 @@ class ModelLoader:
 
                 if hasattr(model, "to"):
                     model = model.to(self._device)
+
+                # Optional LoRA adapter attachment (kept single-model in VRAM)
+                if self._adapter_path:
+                    model = self._attach_adapter(model, self._adapter_path)
+
                 if hasattr(model, "eval"):
                     model.eval()
 
@@ -461,6 +549,12 @@ class ModelLoader:
                 self._last_error = str(exc)
                 logger.error("CUDA unavailable during model load: %s", exc)
                 raise
+            except AdapterLoadError as exc:
+                self._cleanup_partial(torch_module)
+                self._state = ModelState.ERROR
+                self._last_error = str(exc)
+                logger.error("Adapter load error for '%s': %s", self.active_model_id, exc)
+                raise
             except Exception as exc:
                 self._cleanup_partial(torch_module)
                 self._state = ModelState.ERROR
@@ -477,6 +571,210 @@ class ModelLoader:
                 self._last_error = msg
                 logger.error(msg)
                 raise ModelLoaderError(msg) from exc
+
+    def _attach_adapter(self, base_model: Any, adapter_path: str) -> Any:
+        """Attach a local LoRA adapter cleanly without crashing the app."""
+        p = Path(adapter_path)
+        resolved = p if p.is_absolute() else (self._project_root / p)
+
+        if self._adapter_loader_fn is not None:
+            try:
+                return self._adapter_loader_fn(base_model, str(resolved))
+            except Exception as exc:
+                raise AdapterLoadError(
+                    f"Gagal memuat adapter '{adapter_path}': {exc}"
+                ) from exc
+
+        if not resolved.exists():
+            raise AdapterLoadError(
+                f"Folder atau file adapter tidak ditemukan di '{resolved}'. "
+                "Pastikan file adapter LoRA sudah ditempatkan di folder tersebut."
+            )
+
+        try:
+            from peft import PeftModel
+        except ImportError as exc:
+            raise AdapterLoadError(
+                "Paket 'peft' belum terpasang di .venv sehingga adapter LoRA belum "
+                "dapat dimuat. Pasang dengan: pip install --cache-dir "
+                "\"D:\\Experiment Area\\cache\\pip\" peft"
+            ) from exc
+
+        try:
+            adapted = PeftModel.from_pretrained(
+                base_model,
+                str(resolved),
+                is_trainable=False,
+            )
+            if hasattr(adapted, "to"):
+                adapted = adapted.to(self._device)
+            return adapted
+        except Exception as exc:
+            raise AdapterLoadError(
+                f"Gagal memasang LoRA adapter dari '{resolved}': {exc}"
+            ) from exc
+
+    def _check_memory_headroom(self, torch_module: Any) -> Optional[str]:
+        """Verify reasonable RAM/VRAM headroom before loading a new model."""
+        snap = measure_memory_snapshot(torch_module)
+        if (
+            snap.vram_free_mb is not None
+            and snap.vram_free_mb < self._min_free_vram_mb
+        ):
+            return (
+                f"VRAM bebas tidak mencukupi ({snap.vram_free_mb:.0f} MiB bebas, "
+                f"minimum disarankan {self._min_free_vram_mb:.0f} MiB)."
+            )
+        if (
+            snap.ram_available_mb is not None
+            and snap.ram_available_mb < self._min_free_ram_mb
+        ):
+            return (
+                f"RAM sistem bebas sangat rendah ({snap.ram_available_mb:.0f} MiB bebas, "
+                f"minimum disarankan {self._min_free_ram_mb:.0f} MiB)."
+            )
+        return None
+
+    def switch_model(
+        self,
+        *,
+        target_model_id: str,
+        target_base_model: str,
+        target_adapter_path: Optional[str | Path] = None,
+        target_adapter_sha256: Optional[str] = None,
+        fallback_model_id: Optional[str] = None,
+        fallback_base_model: Optional[str] = None,
+        fallback_adapter_path: Optional[str | Path] = None,
+        fallback_adapter_sha256: Optional[str] = None,
+        load_now: bool = True,
+    ) -> SwitchResult:
+        """Safely switch active model with unload-first & automatic fallback.
+
+        Guarantees at most ONE model is ever resident on the RTX 3050 6 GB GPU.
+        """
+        with self._lock:
+            prev_id = self.active_model_id
+            prev_base = self._model_id
+            prev_adapter = self._adapter_path
+            prev_sha = self._adapter_sha256
+            was_loaded = self.is_loaded
+
+            clean_target_id = target_model_id.strip()
+            clean_target_base = target_base_model.strip()
+            clean_target_adapter = (
+                str(target_adapter_path).strip()
+                if target_adapter_path is not None and str(target_adapter_path).strip()
+                else None
+            )
+            clean_target_sha = (target_adapter_sha256 or "").strip() or None
+
+            # No-op if switching to the exact same already-loaded model
+            if (
+                clean_target_id == prev_id
+                and clean_target_base == prev_base
+                and clean_target_adapter == prev_adapter
+                and (not load_now or was_loaded)
+            ):
+                return SwitchResult(
+                    success=True,
+                    active_model_id=prev_id,
+                    previous_model_id=prev_id,
+                    fell_back=False,
+                    loaded_now=was_loaded,
+                    message=f"Model '{prev_id}' sudah aktif.",
+                )
+
+            # 1. Always unload previous model FIRST so two models never coexist in VRAM
+            if was_loaded or self._model is not None:
+                self.unload()
+
+            # 2. Check reasonable RAM/VRAM availability before loading new weights
+            if load_now:
+                try:
+                    torch_mod = self._get_torch()
+                    headroom_err = self._check_memory_headroom(torch_mod)
+                except ModelLoaderError:
+                    headroom_err = None
+            else:
+                headroom_err = None
+
+            # 3. Apply target model spec and attempt load if requested
+            self.configure_version(
+                registry_model_id=clean_target_id,
+                base_model=clean_target_base,
+                adapter_path=clean_target_adapter,
+                adapter_sha256=clean_target_sha,
+            )
+
+            try:
+                if headroom_err is not None:
+                    raise ModelOOMError(headroom_err)
+                if load_now:
+                    self.load()
+                return SwitchResult(
+                    success=True,
+                    active_model_id=self.active_model_id,
+                    previous_model_id=prev_id,
+                    fell_back=False,
+                    loaded_now=self.is_loaded,
+                    message=f"Berhasil beralih ke model '{self.active_model_id}'.",
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                logger.warning(
+                    "Switch to '%s' failed (%s); falling back safely.",
+                    clean_target_id,
+                    err_msg,
+                )
+                self.unload()
+
+                # 4. Restore previous working spec (or explicit stable fallback)
+                restore_id = prev_id
+                restore_base = prev_base
+                restore_adapter = prev_adapter
+                restore_sha = prev_sha
+
+                if restore_id == clean_target_id and fallback_model_id:
+                    restore_id = fallback_model_id
+                    restore_base = fallback_base_model or DEFAULT_MODEL_ID
+                    restore_adapter = (
+                        str(fallback_adapter_path).strip()
+                        if fallback_adapter_path
+                        else None
+                    )
+                    restore_sha = fallback_adapter_sha256
+
+                self.configure_version(
+                    registry_model_id=restore_id,
+                    base_model=restore_base,
+                    adapter_path=restore_adapter,
+                    adapter_sha256=restore_sha,
+                )
+
+                # If previous model was loaded before switch, try restoring it quietly
+                if was_loaded and load_now:
+                    try:
+                        self.load()
+                    except Exception as fb_exc:
+                        logger.warning(
+                            "Could not eagerly reload fallback model '%s': %s",
+                            restore_id,
+                            fb_exc,
+                        )
+                        self._state = ModelState.UNLOADED
+
+                return SwitchResult(
+                    success=False,
+                    active_model_id=self.active_model_id,
+                    previous_model_id=prev_id,
+                    fell_back=True,
+                    loaded_now=self.is_loaded,
+                    message=(
+                        f"Gagal memuat '{clean_target_id}'. "
+                        f"Kembali otomatis ke model stabil '{self.active_model_id}'."
+                    ),
+                    error=err_msg,
+                )
 
     def _cleanup_partial(self, torch_module: Any) -> None:
         self._model = None

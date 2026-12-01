@@ -12,19 +12,22 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
 from core.model_loader import (
+    AdapterLoadError,
     CudaUnavailableError,
     ModelLoader,
     ModelLoaderError,
     ModelOOMError,
     _is_cuda_oom_exception,
 )
-from core.prompt_manager import PromptManager
-from core.safety import RiskLevel, SafetyAction, SafetyGuard
+from core.model_monitor import ModelMonitor
+from core.prompt_manager import PROMPT_VERSION, PromptManager
+from core.safety import SAFETY_POLICY_VERSION, RiskLevel, SafetyAction, SafetyGuard
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,9 @@ class InferenceResult:
     device: str
     dtype: str
     post_safety_override: bool = False
+    request_id: str = ""
+    adapter_sha256: Optional[str] = None
+    tokens_per_second: Optional[float] = None
 
 
 class InferenceEngine:
@@ -68,6 +74,7 @@ class InferenceEngine:
         model_loader: ModelLoader,
         prompt_manager: Optional[PromptManager] = None,
         safety_guard: Optional[SafetyGuard] = None,
+        monitor: Optional[ModelMonitor] = None,
         max_new_tokens: int = 256,
         temperature: float = 0.7,
         top_p: float = 0.8,
@@ -78,6 +85,7 @@ class InferenceEngine:
         self._loader = model_loader
         self._prompt_manager = prompt_manager or PromptManager()
         self._safety = safety_guard or SafetyGuard()
+        self._monitor = monitor
         self._max_new_tokens = max(16, int(max_new_tokens))
         self._temperature = float(temperature)
         self._top_p = float(top_p)
@@ -91,6 +99,7 @@ class InferenceEngine:
         cls,
         model_loader: ModelLoader,
         config: Optional[dict[str, Any]] = None,
+        monitor: Optional[ModelMonitor] = None,
     ) -> "InferenceEngine":
         """Create an InferenceEngine configured from app_config.json."""
         cfg = config or {}
@@ -103,6 +112,7 @@ class InferenceEngine:
             model_loader=model_loader,
             prompt_manager=prompt_manager,
             safety_guard=SafetyGuard(),
+            monitor=monitor,
             max_new_tokens=int(inf_cfg.get("max_new_tokens", 256)),
             temperature=float(inf_cfg.get("temperature", 0.7)),
             top_p=float(inf_cfg.get("top_p", 0.8)),
@@ -110,6 +120,10 @@ class InferenceEngine:
             repetition_penalty=float(inf_cfg.get("repetition_penalty", 1.08)),
             do_sample=bool(inf_cfg.get("do_sample", True)),
         )
+
+    @property
+    def monitor(self) -> Optional[ModelMonitor]:
+        return self._monitor
 
     @property
     def model_loader(self) -> ModelLoader:
@@ -147,6 +161,40 @@ class InferenceEngine:
             raise InferenceCancelledError("Permintaan dibatalkan.")
 
         start_ts = time.perf_counter()
+        request_id = str(uuid.uuid4())
+        active_model_id = self._loader.active_model_id
+        adapter_sha256 = self._loader.adapter_sha256
+
+        def _safe_log(
+            *,
+            status: str,
+            latency_ms: float,
+            device: str,
+            input_tokens: int = 0,
+            output_tokens: int = 0,
+            tokens_per_second: Optional[float] = None,
+            peak_vram_mb: Optional[float] = None,
+            error_type: Optional[str] = None,
+            torch_mod: Any = None,
+        ) -> None:
+            if self._monitor is None:
+                return
+            self._monitor.log_inference(
+                request_id=request_id,
+                model_id=active_model_id,
+                adapter_sha256=adapter_sha256,
+                prompt_version=PROMPT_VERSION,
+                safety_policy_version=SAFETY_POLICY_VERSION,
+                device=device,
+                inference_status=status,
+                latency_ms=latency_ms,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                tokens_per_second=tokens_per_second,
+                peak_vram_mb=peak_vram_mb,
+                error_type=error_type,
+                torch_module=torch_mod,
+            )
 
         # 1. Pre-generation safety screening (outside model weights)
         assessment = self._safety.assess_user_input(cleaned_message)
@@ -157,10 +205,16 @@ class InferenceEngine:
         ):
             elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
             logger.info(
-                "Inference intercepted by safety layer (risk=%s, action=%s, latency=%.1f ms)",
+                "Inference intercepted by safety layer (req=%s, risk=%s, action=%s, latency=%.1f ms)",
+                request_id[:8],
                 assessment.risk_level.value,
                 assessment.action.value,
                 elapsed_ms,
+            )
+            _safe_log(
+                status="safety_intercepted",
+                latency_ms=elapsed_ms,
+                device="safety_local",
             )
             return InferenceResult(
                 response_text=assessment.override_response,
@@ -172,26 +226,55 @@ class InferenceEngine:
                 safety_action=assessment.action,
                 risk_level=assessment.risk_level,
                 thinking_disabled=True,
-                model_id=self._loader.model_id,
+                model_id=active_model_id,
                 device=self._loader.device,
                 dtype=self._loader.dtype_name,
                 post_safety_override=False,
+                request_id=request_id,
+                adapter_sha256=adapter_sha256,
+                tokens_per_second=None,
             )
 
         # 2. Acquire exclusive model lock so no concurrent GPU generation occurs
         with self._inference_lock:
+            active_model_id = self._loader.active_model_id
+            adapter_sha256 = self._loader.adapter_sha256
+
             if cancel_event is not None and cancel_event.is_set():
+                _safe_log(
+                    status="cancelled",
+                    latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                    device=self._loader.device,
+                    error_type="InferenceCancelledError",
+                )
                 raise InferenceCancelledError("Permintaan dibatalkan.")
 
             if not self._loader.is_loaded and status_callback is not None:
-                status_callback("Memuat model lokal Qwen3-0.6B...")
+                status_callback(f"Memuat model lokal {active_model_id}...")
 
             try:
                 model, tokenizer = self._loader.load()
-            except (CudaUnavailableError, ModelOOMError, ModelLoaderError):
+            except (
+                CudaUnavailableError,
+                ModelOOMError,
+                AdapterLoadError,
+                ModelLoaderError,
+            ) as exc:
+                _safe_log(
+                    status="error",
+                    latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                    device=self._loader.device,
+                    error_type=type(exc).__name__,
+                )
                 raise
 
             if cancel_event is not None and cancel_event.is_set():
+                _safe_log(
+                    status="cancelled",
+                    latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                    device=self._loader.device,
+                    error_type="InferenceCancelledError",
+                )
                 raise InferenceCancelledError("Permintaan dibatalkan.")
 
             if status_callback is not None:
@@ -211,12 +294,14 @@ class InferenceEngine:
                 if max_new_tokens is not None
                 else self._max_new_tokens
             )
+            prompt_token_count = 0
 
             try:
                 cuda_available = (
                     hasattr(torch_module, "cuda")
                     and torch_module.cuda.is_available()
                 )
+                effective_device = self._loader.device if cuda_available else "cpu"
                 if cuda_available and hasattr(
                     torch_module.cuda, "reset_peak_memory_stats"
                 ):
@@ -270,6 +355,11 @@ class InferenceEngine:
 
                 new_tokens = output_ids[0][prompt_token_count:]
                 generated_token_count = int(len(new_tokens))
+                tps = (
+                    round(generated_token_count / (gen_elapsed_ms / 1000.0), 2)
+                    if generated_token_count > 0 and gen_elapsed_ms > 0
+                    else None
+                )
 
                 raw_text = tokenizer.decode(
                     new_tokens,
@@ -293,12 +383,25 @@ class InferenceEngine:
                 )
 
                 logger.info(
-                    "Local inference done | prompt_tok=%d gen_tok=%d latency=%.1f ms peak_vram=%.1f MiB safety_post_ok=%s",
+                    "Local inference done | req=%s model=%s prompt_tok=%d gen_tok=%d latency=%.1f ms peak_vram=%.1f MiB safety_post_ok=%s",
+                    request_id[:8],
+                    active_model_id,
                     prompt_token_count,
                     generated_token_count,
                     gen_elapsed_ms,
                     peak_vram_mb or 0.0,
                     post_check.passed,
+                )
+
+                _safe_log(
+                    status="success",
+                    latency_ms=gen_elapsed_ms,
+                    device=effective_device,
+                    input_tokens=prompt_token_count,
+                    output_tokens=generated_token_count,
+                    tokens_per_second=tps,
+                    peak_vram_mb=peak_vram_mb,
+                    torch_mod=torch_module,
                 )
 
                 return InferenceResult(
@@ -311,13 +414,17 @@ class InferenceEngine:
                     safety_action=assessment.action,
                     risk_level=assessment.risk_level,
                     thinking_disabled=built.thinking_disabled,
-                    model_id=self._loader.model_id,
-                    device=self._loader.device,
+                    model_id=active_model_id,
+                    device=effective_device,
                     dtype=self._loader.dtype_name,
                     post_safety_override=not post_check.passed,
+                    request_id=request_id,
+                    adapter_sha256=adapter_sha256,
+                    tokens_per_second=tps,
                 )
 
             except Exception as exc:
+                err_elapsed = (time.perf_counter() - start_ts) * 1000.0
                 if _is_cuda_oom_exception(exc, torch_module):
                     try:
                         if (
@@ -327,6 +434,14 @@ class InferenceEngine:
                             torch_module.cuda.empty_cache()
                     except Exception:
                         pass
+                    _safe_log(
+                        status="error",
+                        latency_ms=err_elapsed,
+                        device=self._loader.device,
+                        input_tokens=prompt_token_count,
+                        error_type="InferenceOOMError",
+                        torch_mod=torch_module,
+                    )
                     msg = (
                         "Memori GPU (VRAM) penuh saat menyusun respons. "
                         "Coba kirim pesan lebih singkat atau muat ulang model."
@@ -334,6 +449,14 @@ class InferenceEngine:
                     logger.error("CUDA OOM during generation: %s", exc)
                     raise InferenceOOMError(msg) from exc
 
+                _safe_log(
+                    status="error",
+                    latency_ms=err_elapsed,
+                    device=self._loader.device,
+                    input_tokens=prompt_token_count,
+                    error_type=type(exc).__name__,
+                    torch_mod=torch_module,
+                )
                 logger.error("Local generation error: %s", exc)
                 raise InferenceError(
                     f"Gagal menghasilkan respons lokal: {exc}"

@@ -63,6 +63,8 @@ class FeedbackCollector:
         explicit_training_consent: bool,
         training_approved: bool,
         session_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        model_id: Optional[str] = None,
     ) -> FeedbackRecord:
         """Insert new feedback or upgrade existing feedback on the same turn."""
         sid = (session_id or self._session_id).strip()
@@ -81,6 +83,8 @@ class FeedbackCollector:
                     explicit_training_consent=explicit_training_consent,
                     training_approved=training_approved,
                     exported_status=ExportStatus.NOT_EXPORTED,
+                    request_id=request_id,
+                    model_id=model_id,
                 )
             except DuplicateFeedbackError:
                 return existing
@@ -95,6 +99,8 @@ class FeedbackCollector:
             preference_category=preference_category,
             explicit_training_consent=explicit_training_consent,
             training_approved=training_approved,
+            request_id=request_id,
+            model_id=model_id,
         )
 
     def record_helpful(
@@ -104,6 +110,8 @@ class FeedbackCollector:
         *,
         preference_category: PreferenceCategory | str = PreferenceCategory.GENERAL,
         session_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        model_id: Optional[str] = None,
     ) -> FeedbackRecord:
         """Record explicit positive feedback (signal only; not auto-approved for training)."""
         return self._upsert_interaction_feedback(
@@ -116,6 +124,8 @@ class FeedbackCollector:
             explicit_training_consent=False,
             training_approved=False,
             session_id=session_id,
+            request_id=request_id,
+            model_id=model_id,
         )
 
     def record_not_helpful(
@@ -125,6 +135,8 @@ class FeedbackCollector:
         *,
         preference_category: PreferenceCategory | str = PreferenceCategory.GENERAL,
         session_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        model_id: Optional[str] = None,
     ) -> FeedbackRecord:
         """Record negative feedback; NEVER automatically eligible as an SFT target."""
         return self._upsert_interaction_feedback(
@@ -137,6 +149,8 @@ class FeedbackCollector:
             explicit_training_consent=False,
             training_approved=False,
             session_id=session_id,
+            request_id=request_id,
+            model_id=model_id,
         )
 
     def record_correction(
@@ -149,6 +163,8 @@ class FeedbackCollector:
         explicit_training_consent: bool = False,
         approve_for_training: bool = False,
         session_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        model_id: Optional[str] = None,
     ) -> FeedbackRecord:
         """Store a user-authored replacement answer (optional explicit training approval)."""
         clean_pref = (preferred_response or "").strip()
@@ -168,6 +184,8 @@ class FeedbackCollector:
             explicit_training_consent=bool(explicit_training_consent),
             training_approved=bool(approve_for_training and explicit_training_consent),
             session_id=session_id,
+            request_id=request_id,
+            model_id=model_id,
         )
 
     def save_learning_example(
@@ -180,6 +198,8 @@ class FeedbackCollector:
         explicit_training_consent: bool = False,
         approve_for_training: bool = False,
         session_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        model_id: Optional[str] = None,
     ) -> FeedbackRecord:
         """Explicitly save an interaction as a candidate or approved learning example."""
         target = (
@@ -208,6 +228,8 @@ class FeedbackCollector:
             explicit_training_consent=bool(explicit_training_consent),
             training_approved=bool(approve_for_training and explicit_training_consent),
             session_id=session_id,
+            request_id=request_id,
+            model_id=model_id,
         )
 
     # ------------------------------------------------------------------
