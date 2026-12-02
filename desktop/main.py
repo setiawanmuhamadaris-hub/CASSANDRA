@@ -12,12 +12,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import queue
 import sys
 import threading
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -122,10 +123,82 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
-class InferenceWorker(QObject):
-    """Qt worker object living on a dedicated background QThread.
+_STOP_WORKER = object()
 
-    Never mutates Qt widgets directly; communicates exclusively via Qt signals.
+
+class _PythonWorkerThread:
+    """Managed Python threading.Thread running sequential GPU tasks safely.
+
+    Using a native CPython threading.Thread instead of a C++ QThread::exec()
+    event loop keeps a single CPython-owned PyThreadState for the entire
+    lifetime of the thread, preventing the Python 3.13 + PySide6 + PyTorch
+    ``_PyThreadState_Attach: non-NULL old thread state`` fatal crash on
+    multi-turn inference.
+    """
+
+    def __init__(
+        self,
+        worker: "InferenceWorker",
+        task_queue: "queue.Queue[Any]",
+        name: str = "CassandraInferenceThread",
+    ) -> None:
+        self._worker = worker
+        self._queue = task_queue
+        self._thread = threading.Thread(
+            target=self._loop,
+            name=name,
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        if not self._thread.is_alive():
+            self._thread.start()
+
+    def isRunning(self) -> bool:
+        """Qt-compatible liveness predicate (preserves M2 test interface)."""
+        return self._thread.is_alive()
+
+    @property
+    def ident(self) -> Optional[int]:
+        return self._thread.ident
+
+    def stop(self, timeout_ms: int = 8000) -> bool:
+        """Signal loop termination and wait cleanly for current step to finish."""
+        if not self._thread.is_alive():
+            return True
+        self._queue.put(_STOP_WORKER)
+        self._thread.join(timeout=max(0.1, timeout_ms / 1000.0))
+        return not self._thread.is_alive()
+
+    def _loop(self) -> None:
+        while True:
+            task = self._queue.get()
+            if task is _STOP_WORKER:
+                self._queue.task_done()
+                break
+            try:
+                kind = task[0]
+                if kind == "generate":
+                    _, user_message, history = task
+                    self._worker.run_generation(user_message, history)
+                elif kind == "preload":
+                    self._worker.run_preload()
+                elif kind == "unload":
+                    self._worker.run_unload()
+                elif kind == "switch":
+                    _, target_version, fallback_version = task
+                    self._worker.run_switch_model(target_version, fallback_version)
+            except Exception:
+                logger.exception("Unhandled error in background worker loop.")
+            finally:
+                self._queue.task_done()
+
+
+class InferenceWorker(QObject):
+    """Signal bridge executed from a dedicated Python threading.Thread.
+
+    Never mutates Qt widgets directly; emitting signals connected via
+    Qt.QueuedConnection posts thread-safe events to the GUI thread.
     """
 
     status_updated = Signal(str)
@@ -140,12 +213,12 @@ class InferenceWorker(QObject):
         self,
         engine: InferenceEngine,
         cancel_event: threading.Event,
+        parent: Optional[QObject] = None,
     ) -> None:
-        super().__init__()
+        super().__init__(parent)
         self._engine = engine
         self._cancel_event = cancel_event
 
-    @Slot(str, list)
     def run_generation(
         self, user_message: str, history: list[dict[str, str]]
     ) -> None:
@@ -193,7 +266,6 @@ class InferenceWorker(QObject):
                 f"Terjadi kesalahan tak terduga saat inferensi lokal: {exc}"
             )
 
-    @Slot()
     def run_preload(self) -> None:
         """Explicitly pre-load the local model off the GUI thread."""
         if self._cancel_event.is_set():
@@ -214,7 +286,6 @@ class InferenceWorker(QObject):
         except Exception as exc:
             self.preload_finished.emit(False, str(exc))
 
-    @Slot()
     def run_unload(self) -> None:
         """Explicitly unload the local model and free GPU VRAM."""
         try:
@@ -223,7 +294,6 @@ class InferenceWorker(QObject):
             self.model_state_changed.emit(False, "Siap · Model dilepas (lazy)")
             self.unload_finished.emit()
 
-    @Slot(object, object)
     def run_switch_model(
         self,
         target_version: object,
@@ -263,12 +333,7 @@ class InferenceWorker(QObject):
 
 
 class ChatSessionController(QObject):
-    """Bridges ChatPanel (GUI thread) and InferenceWorker (background QThread)."""
-
-    _trigger_generate = Signal(str, list)
-    _trigger_preload = Signal()
-    _trigger_unload = Signal()
-    _trigger_switch = Signal(object, object)
+    """Bridges ChatPanel (GUI thread) and InferenceWorker (Python worker thread)."""
 
     turn_completed = Signal(object)
     turn_failed = Signal(str)
@@ -291,30 +356,20 @@ class ChatSessionController(QObject):
         self._shutting_down = False
         self._busy = False
         self._pending_switch_target: Optional[str] = None
+        self._task_queue: queue.Queue[Any] = queue.Queue()
 
-        self._thread = QThread(self)
-        self._thread.setObjectName("CassandraInferenceThread")
         self._worker = InferenceWorker(
             engine=self._engine,
             cancel_event=self._cancel_event,
+            parent=self,
         )
-        self._worker.moveToThread(self._thread)
-
-        # Queued connections: GUI -> Worker thread
-        self._trigger_generate.connect(
-            self._worker.run_generation, Qt.ConnectionType.QueuedConnection
-        )
-        self._trigger_preload.connect(
-            self._worker.run_preload, Qt.ConnectionType.QueuedConnection
-        )
-        self._trigger_unload.connect(
-            self._worker.run_unload, Qt.ConnectionType.QueuedConnection
-        )
-        self._trigger_switch.connect(
-            self._worker.run_switch_model, Qt.ConnectionType.QueuedConnection
+        self._thread = _PythonWorkerThread(
+            worker=self._worker,
+            task_queue=self._task_queue,
+            name="CassandraInferenceThread",
         )
 
-        # Queued connections: Worker thread -> GUI thread
+        # Queued connections: Python worker thread -> Qt GUI thread
         self._worker.status_updated.connect(
             self._on_status_updated, Qt.ConnectionType.QueuedConnection
         )
@@ -346,7 +401,7 @@ class ChatSessionController(QObject):
         return self._busy
 
     @property
-    def worker_thread(self) -> QThread:
+    def worker_thread(self) -> _PythonWorkerThread:
         return self._thread
 
     @Slot(str, list)
@@ -357,7 +412,8 @@ class ChatSessionController(QObject):
             return
         self._busy = True
         self._cancel_event.clear()
-        self._trigger_generate.emit(user_message, history)
+        history_copy = [dict(item) for item in history]
+        self._task_queue.put(("generate", user_message, history_copy))
 
     def request_preload(self) -> None:
         """Trigger explicit background model loading."""
@@ -367,7 +423,7 @@ class ChatSessionController(QObject):
         self._cancel_event.clear()
         self._chat_panel.set_error(None)
         self._chat_panel.set_loading(True, "Memuat model lokal Qwen3-0.6B...")
-        self._trigger_preload.emit()
+        self._task_queue.put(("preload",))
 
     def request_unload(self) -> None:
         """Trigger explicit background model unloading to free VRAM."""
@@ -375,10 +431,10 @@ class ChatSessionController(QObject):
             return
         self._busy = True
         self._chat_panel.set_loading(True, "Melepas model & membebaskan VRAM...")
-        self._trigger_unload.emit()
+        self._task_queue.put(("unload",))
 
     def request_switch_model(self, target_model_id: str) -> None:
-        """Safely switch active model on the background QThread with fallback."""
+        """Safely switch active model on the background worker thread with fallback."""
         if self._shutting_down or self._busy or self._registry is None:
             return
         target = self._registry.get_model(target_model_id)
@@ -395,7 +451,7 @@ class ChatSessionController(QObject):
         self._chat_panel.set_loading(
             True, f"Mengganti model ke {target.display_name}..."
         )
-        self._trigger_switch.emit(target, fallback)
+        self._task_queue.put(("switch", target, fallback))
 
     @Slot(str)
     def _on_status_updated(self, message: str) -> None:
@@ -499,15 +555,14 @@ class ChatSessionController(QObject):
             self.model_switched.emit(result)
 
     def shutdown(self, timeout_ms: int = 8000, unload_model: bool = True) -> None:
-        """Safely cancel pending work, stop the QThread, and release VRAM."""
+        """Safely cancel pending work, stop the worker thread, and release VRAM."""
         if self._shutting_down:
             return
         self._shutting_down = True
         self._cancel_event.set()
 
         if self._thread.isRunning():
-            self._thread.quit()
-            finished = self._thread.wait(timeout_ms)
+            finished = self._thread.stop(timeout_ms=timeout_ms)
             if not finished:
                 logger.warning(
                     "Inference thread did not stop within %d ms; continuing shutdown.",

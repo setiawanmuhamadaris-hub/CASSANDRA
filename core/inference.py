@@ -24,6 +24,7 @@ from core.model_loader import (
     ModelLoaderError,
     ModelOOMError,
     _is_cuda_oom_exception,
+    measure_memory_snapshot,
 )
 from core.model_monitor import ModelMonitor
 from core.prompt_manager import PROMPT_VERSION, PromptManager
@@ -81,6 +82,8 @@ class InferenceEngine:
         top_k: int = 20,
         repetition_penalty: float = 1.08,
         do_sample: bool = True,
+        critical_min_free_ram_mb: float = 64.0,
+        critical_min_free_vram_mb: float = 256.0,
     ) -> None:
         self._loader = model_loader
         self._prompt_manager = prompt_manager or PromptManager()
@@ -92,6 +95,8 @@ class InferenceEngine:
         self._top_k = int(top_k)
         self._repetition_penalty = float(repetition_penalty)
         self._do_sample = bool(do_sample)
+        self._critical_min_free_ram_mb = float(critical_min_free_ram_mb)
+        self._critical_min_free_vram_mb = float(critical_min_free_vram_mb)
         self._inference_lock = threading.Lock()
 
     @classmethod
@@ -296,6 +301,48 @@ class InferenceEngine:
             )
             prompt_token_count = 0
 
+            # Guard against critically low memory before allocating generation tensors
+            mem_pre = measure_memory_snapshot(
+                torch_module=torch_module, allow_import=False
+            )
+            if (
+                mem_pre.vram_free_mb is not None
+                and mem_pre.vram_free_mb < self._critical_min_free_vram_mb
+            ):
+                err_msg = (
+                    f"Memori GPU (VRAM) sangat rendah ({mem_pre.vram_free_mb:.0f} MiB bebas). "
+                    "Inferensi ditunda sementara agar aplikasi tetap stabil."
+                )
+                _safe_log(
+                    status="error",
+                    latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                    device=self._loader.device,
+                    error_type="InferenceOOMError",
+                    torch_mod=torch_module,
+                )
+                raise InferenceOOMError(err_msg)
+            if (
+                mem_pre.ram_available_mb is not None
+                and mem_pre.ram_available_mb < self._critical_min_free_ram_mb
+            ):
+                err_msg = (
+                    f"RAM sistem sangat rendah ({mem_pre.ram_available_mb:.0f} MiB bebas). "
+                    "Tutup aplikasi berat lain lalu kirim pesan kembali."
+                )
+                _safe_log(
+                    status="error",
+                    latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                    device=self._loader.device,
+                    error_type="InferenceOOMError",
+                    torch_mod=torch_module,
+                )
+                raise InferenceOOMError(err_msg)
+
+            encoded: Any = None
+            input_ids: Any = None
+            output_ids: Any = None
+            new_tokens: Any = None
+
             try:
                 cuda_available = (
                     hasattr(torch_module, "cuda")
@@ -461,3 +508,9 @@ class InferenceEngine:
                 raise InferenceError(
                     f"Gagal menghasilkan respons lokal: {exc}"
                 ) from exc
+            finally:
+                # Release intermediate generation tensors promptly between turns
+                del new_tokens
+                del output_ids
+                del input_ids
+                del encoded

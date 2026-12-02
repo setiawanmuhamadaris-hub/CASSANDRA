@@ -50,12 +50,17 @@ class _StubEngine:
         delay_s: float = 0.08,
         reply_text: str = "Halo, terima kasih sudah berbagi.",
         raise_exc: Optional[Exception] = None,
+        fail_on_calls: Optional[set[int]] = None,
     ) -> None:
         self.model_loader = _StubLoader()
         self._delay_s = delay_s
         self._reply_text = reply_text
         self._raise_exc = raise_exc
+        self._fail_on_calls = set(fail_on_calls or set())
         self.worker_thread_id: Optional[int] = None
+        self.thread_ids: list[int] = []
+        self.history_lengths: list[int] = []
+        self.call_count: int = 0
 
     def generate_reply(
         self,
@@ -64,8 +69,12 @@ class _StubEngine:
         status_callback: Any = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> InferenceResult:
-        _ = (user_message, history)
-        self.worker_thread_id = threading.get_ident()
+        _ = user_message
+        self.call_count += 1
+        tid = threading.get_ident()
+        self.worker_thread_id = tid
+        self.thread_ids.append(tid)
+        self.history_lengths.append(len(history) if isinstance(history, list) else 0)
         if status_callback:
             status_callback("Menyusun respons lokal...")
         steps = max(1, int(self._delay_s / 0.01))
@@ -76,14 +85,16 @@ class _StubEngine:
                 raise InferenceCancelledError("cancelled")
             time.sleep(0.01)
 
-        if self._raise_exc is not None:
+        if self._raise_exc is not None and (
+            not self._fail_on_calls or self.call_count in self._fail_on_calls
+        ):
             raise self._raise_exc
 
         self.model_loader.is_loaded = True
         return InferenceResult(
-            response_text=self._reply_text,
+            response_text=f"{self._reply_text} (#{self.call_count})",
             latency_ms=self._delay_s * 1000.0,
-            prompt_tokens=42,
+            prompt_tokens=42 + self.call_count * 10,
             generated_tokens=12,
             peak_vram_mb=1350.0,
             used_model=True,
@@ -216,4 +227,95 @@ def test_safe_shutdown_while_worker_active(qapp: QApplication) -> None:
     controller.shutdown(timeout_ms=3000, unload_model=True)
     assert not controller.worker_thread.isRunning()
     assert engine.model_loader.unload_calls == 1
+    panel.close()
+
+
+def test_multiturn_ten_consecutive_messages_reuse_single_worker_thread(
+    qapp: QApplication,
+) -> None:
+    """M4.1 regression: 10 consecutive turns run cleanly on one Python worker thread."""
+    panel = ChatPanel()
+    engine = _StubEngine(delay_s=0.01, reply_text="Respons multi-turn stabil")
+    controller = ChatSessionController(chat_panel=panel, engine=engine)
+
+    gui_thread_id = threading.get_ident()
+    received: list[InferenceResult] = []
+    failed: list[str] = []
+    controller.turn_completed.connect(received.append)
+    controller.turn_failed.connect(failed.append)
+
+    for idx in range(1, 11):
+        assert panel.submit_text(f"Pesan uji kestabilan ke-{idx}") is True
+        assert _wait_for(lambda n=idx: len(received) == n, qapp, timeout_ms=2000) is True
+        assert controller.worker_thread.isRunning() is True
+        assert panel.input_enabled is True
+        assert panel.is_loading is False
+
+    assert failed == []
+    assert engine.call_count == 10
+    assert len(set(engine.thread_ids)) == 1
+    assert engine.thread_ids[0] != gui_thread_id
+    assert engine.history_lengths == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+    assert len(panel.get_history()) == 20
+
+    controller.shutdown(timeout_ms=3000, unload_model=True)
+    assert not controller.worker_thread.isRunning()
+    panel.close()
+
+
+def test_error_recovery_and_unload_reload_cycle_in_same_session(
+    qapp: QApplication,
+) -> None:
+    """M4.1 regression: transient error keeps app usable, then unload/reload succeeds."""
+    panel = ChatPanel()
+    engine = _StubEngine(
+        delay_s=0.01,
+        reply_text="Respons pemulihan",
+        raise_exc=RuntimeError("Simulasi kegagalan sementara"),
+        fail_on_calls={2},
+    )
+    controller = ChatSessionController(chat_panel=panel, engine=engine)
+
+    received: list[InferenceResult] = []
+    failed: list[str] = []
+    controller.turn_completed.connect(received.append)
+    controller.turn_failed.connect(failed.append)
+
+    # Turn 1 succeeds
+    assert panel.submit_text("Pesan pertama normal.") is True
+    assert _wait_for(lambda: len(received) == 1, qapp, timeout_ms=2000) is True
+    assert engine.model_loader.is_loaded is True
+    assert len(panel.get_history()) == 2
+
+    # Turn 2 triggers simulated error — worker stays alive, input re-enabled, turn rolled back
+    assert panel.submit_text("Pesan kedua memicu error.") is True
+    assert _wait_for(lambda: len(failed) == 1, qapp, timeout_ms=2000) is True
+    assert controller.worker_thread.isRunning() is True
+    assert panel.input_enabled is True
+    assert panel.is_loading is False
+    assert panel.error_message is not None
+    assert "Simulasi kegagalan sementara" in panel.error_message
+    assert len(panel.get_history()) == 2
+
+    # Turn 3 recovers cleanly in the same session
+    assert panel.submit_text("Pesan ketiga setelah pemulihan.") is True
+    assert _wait_for(lambda: len(received) == 2, qapp, timeout_ms=2000) is True
+    assert len(panel.get_history()) == 4
+
+    # Explicit unload frees model cleanly
+    controller.request_unload()
+    assert _wait_for(lambda: not controller.is_busy, qapp, timeout_ms=2000) is True
+    assert engine.model_loader.is_loaded is False
+    assert engine.model_loader.unload_calls == 1
+    assert panel.is_loading is False
+
+    # Turn 4 reloads model and generates cleanly
+    assert panel.submit_text("Pesan keempat setelah reload.") is True
+    assert _wait_for(lambda: len(received) == 3, qapp, timeout_ms=2000) is True
+    assert engine.model_loader.is_loaded is True
+    assert len(panel.get_history()) == 6
+
+    controller.shutdown(timeout_ms=3000, unload_model=True)
+    assert not controller.worker_thread.isRunning()
+    assert engine.model_loader.unload_calls == 2
     panel.close()

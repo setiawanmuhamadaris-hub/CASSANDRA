@@ -201,3 +201,83 @@ def test_generation_oom_raises_clean_error(tmp_path: Path) -> None:
 
     with pytest.raises(InferenceOOMError):
         engine.generate_reply("Halo CASSANDRA")
+
+
+def test_critically_low_vram_defers_generation_without_calling_model(
+    tmp_path: Path,
+) -> None:
+    """M4.1 regression: critically low VRAM is rejected gracefully before generate()."""
+    fake_torch = _FakeTorch()
+    fake_torch.cuda.mem_get_info = lambda idx=0: (  # type: ignore[method-assign]
+        128 * 1024 * 1024,
+        6144 * 1024 * 1024,
+    )
+    generated_called = {"count": 0}
+
+    class _GuardedModel(_FakeModel):
+        def generate(self, **kwargs: Any) -> _FakeTensor:
+            generated_called["count"] += 1
+            return super().generate(**kwargs)
+
+    loader = ModelLoader(
+        hf_cache_dir=str(tmp_path / "hf"),
+        torch_module=fake_torch,
+        tokenizer_loader=lambda *a, **k: _FakeTokenizer("unused"),
+        model_loader_fn=lambda *a, **k: _GuardedModel(),
+        min_free_vram_mb=64.0,
+        min_free_ram_mb=32.0,
+    )
+    engine = InferenceEngine(
+        model_loader=loader,
+        critical_min_free_vram_mb=256.0,
+    )
+
+    with pytest.raises(InferenceOOMError, match="VRAM"):
+        engine.generate_reply("Halo CASSANDRA")
+    assert generated_called["count"] == 0
+
+
+def test_critically_low_ram_defers_generation_without_calling_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M4.1 regression: critically low RAM is rejected gracefully before generate()."""
+    from core.model_loader import MemorySnapshot
+
+    generated_called = {"count": 0}
+
+    class _GuardedModel(_FakeModel):
+        def generate(self, **kwargs: Any) -> _FakeTensor:
+            generated_called["count"] += 1
+            return super().generate(**kwargs)
+
+    loader = ModelLoader(
+        hf_cache_dir=str(tmp_path / "hf"),
+        torch_module=_FakeTorch(),
+        tokenizer_loader=lambda *a, **k: _FakeTokenizer("unused"),
+        model_loader_fn=lambda *a, **k: _GuardedModel(),
+    )
+    # Pre-load before simulating sudden OS RAM drop
+    loader.load()
+
+    monkeypatch.setattr(
+        "core.inference.measure_memory_snapshot",
+        lambda **kwargs: MemorySnapshot(
+            ram_total_mb=12000.0,
+            ram_available_mb=32.0,
+            ram_used_mb=11968.0,
+            vram_total_mb=6144.0,
+            vram_allocated_mb=1145.0,
+            vram_reserved_mb=1200.0,
+            vram_peak_allocated_mb=1272.0,
+            vram_free_mb=4800.0,
+        ),
+    )
+
+    engine = InferenceEngine(
+        model_loader=loader,
+        critical_min_free_ram_mb=64.0,
+    )
+
+    with pytest.raises(InferenceOOMError, match="RAM"):
+        engine.generate_reply("Halo CASSANDRA")
+    assert generated_called["count"] == 0
