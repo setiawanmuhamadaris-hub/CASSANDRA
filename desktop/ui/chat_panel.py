@@ -631,8 +631,28 @@ class ChatPanel(QWidget):
         return lbl.text() if lbl is not None else ""
 
     def get_turn_metadata(self, turn_id: str) -> dict[str, Optional[str]]:
-        """Return request_id and model_id associated with an assistant turn."""
-        return dict(self._turn_metadata.get(turn_id, {"request_id": None, "model_id": None}))
+        """Return request_id, model_id, and rendered text associated with an assistant turn."""
+        return dict(
+            self._turn_metadata.get(
+                turn_id,
+                {
+                    "request_id": None,
+                    "model_id": None,
+                    "user_message": None,
+                    "assistant_response": None,
+                },
+            )
+        )
+
+    def get_turn_by_request_id(self, request_id: str) -> Optional[dict[str, Optional[str]]]:
+        """Look up rendered assistant turn metadata by exact request_id."""
+        target = (request_id or "").strip()
+        if not target:
+            return None
+        for turn_id, meta in self._turn_metadata.items():
+            if meta.get("request_id") == target:
+                return {"turn_id": turn_id, **meta}
+        return None
 
     def set_turn_feedback_badge(self, turn_id: str, text: str) -> None:
         """Display an inline feedback status note on a specific assistant bubble."""
@@ -830,6 +850,8 @@ class ChatPanel(QWidget):
             self._turn_metadata[turn_id] = {
                 "request_id": (request_id or "").strip() or None,
                 "model_id": (model_id or "").strip() or None,
+                "user_message": paired_user or None,
+                "assistant_response": text,
             }
         return turn_id
 

@@ -10,6 +10,7 @@ PRIVACY: Never logs raw user messages or assistant responses in standard logs.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 import uuid
@@ -31,6 +32,37 @@ from core.prompt_manager import PROMPT_VERSION, PromptManager
 from core.safety import SAFETY_POLICY_VERSION, RiskLevel, SafetyAction, SafetyGuard
 
 logger = logging.getLogger(__name__)
+
+_ECHO_TOK_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+
+
+def _is_near_duplicate_of_last_assistant(
+    reply_text: str,
+    history: Optional[Sequence[dict[str, str]]],
+) -> bool:
+    """Detect when a small LLM copies the immediately preceding assistant turn verbatim."""
+    if not reply_text or not history:
+        return False
+    prev_assistant = ""
+    for item in reversed(history):
+        if isinstance(item, dict) and str(item.get("role", "")).strip().lower() == "assistant":
+            prev_assistant = str(item.get("content", "")).strip()
+            if prev_assistant:
+                break
+    if len(prev_assistant) < 40 or len(reply_text.strip()) < 40:
+        return False
+
+    norm_new = " ".join(reply_text.strip().lower().split())
+    norm_prev = " ".join(prev_assistant.lower().split())
+    if norm_new == norm_prev:
+        return True
+
+    new_toks = set(_ECHO_TOK_RE.findall(norm_new))
+    prev_toks = set(_ECHO_TOK_RE.findall(norm_prev))
+    if not new_toks or not prev_toks:
+        return False
+    jaccard = len(new_toks & prev_toks) / max(1, len(new_toks | prev_toks))
+    return jaccard >= 0.88
 
 
 class InferenceError(RuntimeError):
@@ -66,6 +98,7 @@ class InferenceResult:
     adapter_sha256: Optional[str] = None
     tokens_per_second: Optional[float] = None
     retrieved_memory_ids: tuple[str, ...] = ()
+    resolution_source: str = "model"  # 'model', 'personal_memory', 'safety_layer'
 
 
 class InferenceEngine:
@@ -78,6 +111,7 @@ class InferenceEngine:
         safety_guard: Optional[SafetyGuard] = None,
         monitor: Optional[ModelMonitor] = None,
         memory_retriever: Optional[Any] = None,
+        personal_fact_resolver: Optional[Any] = None,
         max_new_tokens: int = 256,
         temperature: float = 0.7,
         top_p: float = 0.8,
@@ -93,6 +127,16 @@ class InferenceEngine:
         self._safety = safety_guard or SafetyGuard()
         self._monitor = monitor
         self._memory_retriever = memory_retriever
+        if personal_fact_resolver is not None:
+            self._fact_resolver = personal_fact_resolver
+        elif memory_retriever is not None and hasattr(memory_retriever, "manager"):
+            from continual_learning.memory.personal_fact_resolver import (
+                PersonalFactResolver,
+            )
+
+            self._fact_resolver = PersonalFactResolver(manager=memory_retriever.manager)
+        else:
+            self._fact_resolver = None
         self._max_new_tokens = max(16, int(max_new_tokens))
         self._temperature = float(temperature)
         self._top_p = float(top_p)
@@ -111,6 +155,7 @@ class InferenceEngine:
         config: Optional[dict[str, Any]] = None,
         monitor: Optional[ModelMonitor] = None,
         memory_retriever: Optional[Any] = None,
+        personal_fact_resolver: Optional[Any] = None,
     ) -> "InferenceEngine":
         """Create an InferenceEngine configured from app_config.json."""
         cfg = config or {}
@@ -126,6 +171,7 @@ class InferenceEngine:
             safety_guard=SafetyGuard(),
             monitor=monitor,
             memory_retriever=memory_retriever,
+            personal_fact_resolver=personal_fact_resolver,
             max_new_tokens=int(inf_cfg.get("max_new_tokens", 256)),
             temperature=float(inf_cfg.get("temperature", 0.7)),
             top_p=float(inf_cfg.get("top_p", 0.8)),
@@ -138,6 +184,10 @@ class InferenceEngine:
     @property
     def memory_retriever(self) -> Optional[Any]:
         return self._memory_retriever
+
+    @property
+    def personal_fact_resolver(self) -> Optional[Any]:
+        return self._fact_resolver
 
     @property
     def monitor(self) -> Optional[ModelMonitor]:
@@ -251,7 +301,58 @@ class InferenceEngine:
                 request_id=request_id,
                 adapter_sha256=adapter_sha256,
                 tokens_per_second=None,
+                resolution_source="safety_layer",
             )
+
+        # 1.5 Deterministic personal fact lookup from verified local SQLite memories
+        if self._fact_resolver is not None:
+            try:
+                resolution = self._fact_resolver.resolve(
+                    cleaned_message, request_id=request_id
+                )
+            except Exception as exc:
+                logger.warning(
+                    "PersonalFactResolver skipped safely (%s): %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                resolution = None
+
+            if resolution is not None and resolution.matched:
+                elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
+                logger.info(
+                    "Personal fact resolved deterministically | req=%s intent=%s status=%s mem_hits=%d latency=%.1f ms",
+                    request_id[:8],
+                    resolution.intent.value if resolution.intent else "none",
+                    resolution.status,
+                    len(resolution.memory_ids),
+                    elapsed_ms,
+                )
+                _safe_log(
+                    status="success",
+                    latency_ms=elapsed_ms,
+                    device="memory_local",
+                )
+                return InferenceResult(
+                    response_text=resolution.response_text,
+                    latency_ms=round(elapsed_ms, 2),
+                    prompt_tokens=0,
+                    generated_tokens=0,
+                    peak_vram_mb=None,
+                    used_model=False,
+                    safety_action=assessment.action,
+                    risk_level=assessment.risk_level,
+                    thinking_disabled=True,
+                    model_id=active_model_id,
+                    device="memory_local",
+                    dtype=self._loader.dtype_name,
+                    post_safety_override=False,
+                    request_id=request_id,
+                    adapter_sha256=adapter_sha256,
+                    tokens_per_second=None,
+                    retrieved_memory_ids=resolution.memory_ids,
+                    resolution_source="personal_memory",
+                )
 
         # 2. Acquire exclusive model lock so no concurrent GPU generation occurs
         with self._inference_lock:
@@ -451,6 +552,65 @@ class InferenceEngine:
                 cleaned_reply = PromptManager.strip_residual_think_tags(
                     str(raw_text)
                 )
+
+                # Guard against small-LLM in-context verbatim echoing of the prior assistant turn
+                if _is_near_duplicate_of_last_assistant(cleaned_reply, history):
+                    logger.info(
+                        "Detected near-duplicate of prior assistant turn (req=%s); regenerating cleanly.",
+                        request_id[:8],
+                    )
+                    retry_built = self._prompt_manager.build_prompt(
+                        user_message=cleaned_message,
+                        history=None,
+                        tokenizer=tokenizer,
+                        extra_safety_note=assessment.extra_system_instruction,
+                        memory_context=memory_context_block,
+                        max_memory_tokens=self._max_memory_context_tokens,
+                    )
+                    retry_encoded = tokenizer(
+                        retry_built.formatted_text,
+                        return_tensors="pt",
+                        add_special_tokens=False,
+                    )
+                    retry_input_ids = retry_encoded["input_ids"]
+                    if hasattr(retry_input_ids, "to"):
+                        retry_encoded = {
+                            k: v.to(self._loader.device) if hasattr(v, "to") else v
+                            for k, v in retry_encoded.items()
+                        }
+                        retry_input_ids = retry_encoded["input_ids"]
+                    retry_prompt_tok = int(retry_input_ids.shape[-1])
+                    retry_kwargs = dict(gen_kwargs)
+                    retry_kwargs["repetition_penalty"] = max(
+                        float(gen_kwargs.get("repetition_penalty", 1.08)), 1.18
+                    )
+                    if retry_kwargs.get("do_sample", False):
+                        retry_kwargs["temperature"] = max(
+                            float(retry_kwargs.get("temperature", 0.7)), 0.85
+                        )
+                    retry_start = time.perf_counter()
+                    with ctx:
+                        retry_out = model.generate(**retry_encoded, **retry_kwargs)
+                    if cuda_available and hasattr(torch_module.cuda, "synchronize"):
+                        torch_module.cuda.synchronize()
+                    gen_elapsed_ms += (time.perf_counter() - retry_start) * 1000.0
+                    retry_new = retry_out[0][retry_prompt_tok:]
+                    retry_gen_tokens = int(len(retry_new))
+                    retry_text = PromptManager.strip_residual_think_tags(
+                        str(tokenizer.decode(retry_new, skip_special_tokens=True))
+                    )
+                    del retry_new
+                    del retry_out
+                    del retry_input_ids
+                    del retry_encoded
+                    if retry_text:
+                        cleaned_reply = retry_text
+                        generated_token_count = retry_gen_tokens
+                        tps = (
+                            round(generated_token_count / (gen_elapsed_ms / 1000.0), 2)
+                            if generated_token_count > 0 and gen_elapsed_ms > 0
+                            else tps
+                        )
 
                 peak_vram_mb: Optional[float] = None
                 if cuda_available and hasattr(

@@ -84,7 +84,7 @@
     "max_context_tokens": 220,
     "temp_memory_expiry_days": 7,
     "max_extraction_queue": 4,
-    "min_free_ram_for_extraction_mb": 256,
+    "min_free_ram_for_extraction_mb": 64,
     "memory_export_dir": "data/memory"
   },
   "adaptive_greeting": {

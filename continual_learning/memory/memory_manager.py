@@ -721,6 +721,21 @@ class MemoryManager:
 
             if conflict_row is not None:
                 old_item = self._row_to_item(conflict_row)
+                # Guard: never overwrite a verified/high-confidence memory with a
+                # materially lower-confidence automatic extraction candidate.
+                if not allow_user_manual_edit and (
+                    (old_item.privacy_class == PrivacyClass.USER_EDITED_LOCAL.value and confidence < 0.90)
+                    or (old_item.confidence >= 0.85 and confidence < old_item.confidence - 0.12)
+                ):
+                    return MemorySaveOutcome(
+                        action="rejected_low_confidence",
+                        memory=old_item,
+                        reason_code="conflict_lower_confidence_protected",
+                        reason_detail=(
+                            "Memori terverifikasi dengan keyakinan tinggi tidak ditimpa "
+                            "oleh kandidat berkeyakinan lebih rendah."
+                        ),
+                    )
                 # Prefer explicit newer statement: update in place & record audit trail
                 # while keeping conflict traceability in memory_history.
                 conn.execute(

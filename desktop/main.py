@@ -119,7 +119,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_context_tokens": 220,
         "temp_memory_expiry_days": 7,
         "max_extraction_queue": 4,
-        "min_free_ram_for_extraction_mb": 256,
+        "min_free_ram_for_extraction_mb": 64,
         "memory_export_dir": "data/memory",
     },
     "adaptive_greeting": {
@@ -471,7 +471,7 @@ class ChatSessionController(QObject):
             cancel_event=self._cancel_event,
             memory_extractor=self._memory_extractor,
             min_free_ram_for_extraction_mb=float(
-                mem_cfg.get("min_free_ram_for_extraction_mb", 256.0)
+                mem_cfg.get("min_free_ram_for_extraction_mb", 64.0)
             ),
             on_extraction_done=self._mark_extraction_finished,
             parent=self,
@@ -637,7 +637,9 @@ class ChatSessionController(QObject):
             return
 
         if isinstance(result, InferenceResult):
-            if result.used_model:
+            if getattr(result, "resolution_source", "model") == "personal_memory":
+                meta = f"Memori pribadi lokal · {result.model_id}"
+            elif result.used_model:
                 meta = (
                     f"{result.model_id} · {result.latency_ms / 1000.0:.2f} dtk · "
                     f"{result.generated_tokens} token"

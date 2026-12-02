@@ -87,19 +87,57 @@ def _slug_key(prefix: str, value: str, max_slug_len: int = 36) -> str:
     return f"{prefix}.{slug}" if slug else prefix
 
 
+def _format_major_label(raw: str) -> str:
+    """Normalize lowercase major names to Title Case while preserving acronyms."""
+    cleaned = _clean_phrase(raw, max_len=80)
+    if not cleaned:
+        return ""
+    if cleaned.islower():
+        small = {"dan", "of", "and", "in", "for"}
+        words = cleaned.split()
+        return " ".join(
+            w if (i > 0 and w in small) else w.capitalize()
+            for i, w in enumerate(words)
+        )
+    return cleaned
+
+
 def _split_clauses(text: str) -> list[str]:
     """Split utterance into short self-contained clauses for cleaner extraction."""
     parts = re.split(r"[.!?\n;]+", text)
-    return [p.strip() for p in parts if p and p.strip()]
+    clauses: list[str] = []
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        # Also split comma-separated self-introduction clauses so e.g.
+        # "tapi kita belum kenalan, kenalin aku Aris, aku mahasiswa ..." yields clean units.
+        sub_parts = [s.strip() for s in cleaned.split(",") if s and s.strip()]
+        if len(sub_parts) > 1:
+            clauses.extend(sub_parts)
+        else:
+            clauses.append(cleaned)
+    return clauses
 
 
 # --- Structured Indonesian + English explicit self-statement patterns ---
 
 _NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Explicit self-introductions (Indonesian + English) — MUST refer to self (aku/saya/namaku/my),
+    # never allowing "kenalin temanku Budi" to capture another person's name.
     re.compile(
-        r"\b(?:nama(?:ku|\s+(?:saya|aku))|panggil\s+(?:aku|saya)|kenalin\s+(?:aku|saya)|my\s+name\s+is|call\s+me)\s*"
+        r"\b(?:nama(?:ku|\s+(?:saya|aku))|panggil\s+(?:aku|saya)"
+        r"|(?:per)?kenal(?:in|kan)\s+(?:nama(?:ku|\s+(?:saya|aku))|aku|saya)"
+        r"|my\s+name\s+is|call\s+me)\s*"
         r"(?:adalah|itu|aja|saja)?\s*([A-Za-z][A-Za-z'\-]{1,24}(?:\s+[A-Za-z][A-Za-z'\-]{1,20}){0,2})",
         re.IGNORECASE,
+    ),
+    # Direct self-intro "aku Aris" / "Aku Aris" / "saya Aris" / "I'm Aris" ONLY at clause/greeting start
+    # with an explicitly capitalized proper name.
+    re.compile(
+        r"(?:^|(?:[Hh]alo|[Hh]ai|[Hh]i|[Hh]ello|[Hh]ey|[Kk]enalan|[Pp]erkenalkan|[Kk]enalin)\s*[,!]?\s*)"
+        r"(?:[Aa]ku|[Ss]aya|I'm|I\s+am)\s+([A-Z][a-z'\-]{1,22}(?:\s+[A-Z][a-z'\-]{1,20})?)"
+        r"(?=\s*(?:$|[,.!?;]|(?:dari|mahasiswa|mahasiswi|kuliah|kerja|bekerja|tinggal|asal|dan|from|a\s+student)\b))",
     ),
 )
 
@@ -116,15 +154,65 @@ _LOCATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-_EDUCATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+_EDUCATION_MAJOR_INSTITUTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "aku mahasiswa teknik informatika di UDINUS", "saya kuliah jurusan Sistem Informasi di UI"
     re.compile(
-        r"\b(?:aku|saya)\s+(?:kuliah|mahasiswa|mahasiswi|studi|belajar)\s+"
-        r"(?:jurusan\s+|prodi\s+|di\s+)?([^,.!?]{3,90})",
+        r"\b(?:aku|saya)\s+(?:adalah\s+)?(?:mahasiswa|mahasiswi|kuliah|studi|belajar)\s+"
+        r"(?:jurusan\s+|prodi\s+)?([A-Za-z][A-Za-z\s&\-]{2,60}?)\s+di\s+"
+        r"([A-Za-z0-9][A-Za-z0-9\s.\-&']{1,60})(?=$|[,!?.;])",
+        re.IGNORECASE,
+    ),
+    # English: "I study Computer Science at UDINUS", "I'm a Computer Science student at MIT"
+    re.compile(
+        r"\b(?:i\s+(?:study|am\s+studying|am\s+majoring\s+in)|i'?m\s+(?:studying|majoring\s+in))\s+"
+        r"([A-Za-z][A-Za-z\s&\-]{2,60}?)\s+at\s+"
+        r"([A-Za-z0-9][A-Za-z0-9\s.\-&']{1,60})(?=$|[,!?.;])",
         re.IGNORECASE,
     ),
     re.compile(
+        r"\b(?:i'?m|i\s+am)\s+a\s+([A-Za-z][A-Za-z\s&\-]{2,50}?)\s+student\s+at\s+"
+        r"([A-Za-z0-9][A-Za-z0-9\s.\-&']{1,60})(?=$|[,!?.;])",
+        re.IGNORECASE,
+    ),
+)
+
+_EDUCATION_INSTITUTION_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:aku|saya)\s+(?:kuliah|studi|mahasiswa|mahasiswi)\s+(?:di\s+)?"
+        r"((?:universitas|institut|politeknik|kampus|sekolah\s+tinggi)\s+[A-Za-z0-9\s.\-&']{2,55}|[A-Z]{2,12})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:aku|saya)\s+kuliah\s+di\s+([A-Za-z0-9][A-Za-z0-9\s.\-&']{1,60})(?=$|[,!?.;])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i\s+(?:study|go\s+to\s+university|attend))\s+(?:at\s+)?([A-Za-z0-9][A-Za-z0-9\s.\-&']{2,60})(?=$|[,!?.;])",
+        re.IGNORECASE,
+    ),
+)
+
+_EDUCATION_MAJOR_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:aku|saya)\s+(?:kuliah\s+|mahasiswa\s+|mahasiswi\s+)?(?:jurusan|prodi)\s+"
+        r"([A-Za-z][A-Za-z\s&\-]{2,60})(?=$|[,!?.;])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:my\s+major\s+is|i'?m\s+majoring\s+in|i\s+major\s+in)\s+([A-Za-z][A-Za-z\s&\-]{2,60})(?=$|[,!?.;])",
+        re.IGNORECASE,
+    ),
+)
+
+_EDUCATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
         r"\b(?:aku|saya)\s+(?:sedang|lagi)\s+(?:mengerjakan|nyusun|menyusun|fokus)\s+"
         r"((?:skripsi|tesis|disertasi|tugas\s+akhir)[^,.!?]{0,90})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:aku|saya)\s+(?:kuliah|mahasiswa|mahasiswi|studi|belajar)\s+"
+        r"(?:jurusan\s+|prodi\s+|di\s+)?([^,.!?]{3,90})",
         re.IGNORECASE,
     ),
     re.compile(
@@ -283,7 +371,9 @@ _NAME_BLACKLIST: frozenset[str] = frozenset(
         "sibuk", "bingung", "stres", "cemas", "disini", "sini", "aku",
         "saya", "kamu", "cassandra", "tidak", "bukan", "ingin", "mau",
         "punya", "ada", "bisa", "harus", "belum", "sudah", "tired", "sad",
-        "happy", "busy", "working", "here",
+        "happy", "busy", "working", "here", "mahasiswa", "mahasiswi",
+        "pelajar", "pekerja", "karyawan", "teman", "temanku", "sahabat",
+        "dokter", "student", "engineer", "developer", "orang", "seorang",
     }
 )
 
@@ -378,25 +468,105 @@ class MemoryExtractor:
                         )
                         break
 
-            # 3. Education
-            for pat in _EDUCATION_PATTERNS:
+            # 3. Education — structured major + institution extraction
+            edu_structured_found = False
+            for pat in _EDUCATION_MAJOR_INSTITUTION_PATTERNS:
                 m = pat.search(clause)
                 if m:
-                    edu = _clean_phrase(m.group(1), max_len=120)
-                    if len(edu) >= 3:
+                    major_val = _format_major_label(m.group(1))
+                    inst_val = _clean_phrase(m.group(2), max_len=80)
+                    if len(major_val) >= 3:
                         _add(
                             MemoryCandidate(
                                 category=MemoryCategory.EDUCATION.value,
-                                memory_key="education.current",
-                                memory_value=edu,
-                                confidence=0.84,
-                                importance=0.72,
+                                memory_key="education.major",
+                                memory_value=major_val,
+                                confidence=0.88,
+                                importance=0.76,
                                 source_request_id=source_request_id,
                                 extraction_method="rule_structured",
                                 source_utterance=text,
                             )
                         )
+                        edu_structured_found = True
+                    if len(inst_val) >= 2:
+                        _add(
+                            MemoryCandidate(
+                                category=MemoryCategory.EDUCATION.value,
+                                memory_key="education.institution",
+                                memory_value=inst_val,
+                                confidence=0.88,
+                                importance=0.78,
+                                source_request_id=source_request_id,
+                                extraction_method="rule_structured",
+                                source_utterance=text,
+                            )
+                        )
+                        edu_structured_found = True
+                    if edu_structured_found:
                         break
+
+            if not edu_structured_found:
+                for pat in _EDUCATION_MAJOR_ONLY_PATTERNS:
+                    m = pat.search(clause)
+                    if m:
+                        major_val = _format_major_label(m.group(1))
+                        if len(major_val) >= 3:
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.EDUCATION.value,
+                                    memory_key="education.major",
+                                    memory_value=major_val,
+                                    confidence=0.86,
+                                    importance=0.75,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                )
+                            )
+                            edu_structured_found = True
+                            break
+
+            if not edu_structured_found:
+                for pat in _EDUCATION_INSTITUTION_ONLY_PATTERNS:
+                    m = pat.search(clause)
+                    if m:
+                        inst_val = _clean_phrase(m.group(1), max_len=80)
+                        if len(inst_val) >= 2:
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.EDUCATION.value,
+                                    memory_key="education.institution",
+                                    memory_value=inst_val,
+                                    confidence=0.86,
+                                    importance=0.76,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                )
+                            )
+                            edu_structured_found = True
+                            break
+
+            if not edu_structured_found:
+                for pat in _EDUCATION_PATTERNS:
+                    m = pat.search(clause)
+                    if m:
+                        edu = _clean_phrase(m.group(1), max_len=120)
+                        if len(edu) >= 3:
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.EDUCATION.value,
+                                    memory_key="education.current",
+                                    memory_value=edu,
+                                    confidence=0.84,
+                                    importance=0.72,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                )
+                            )
+                            break
 
             # 4. Work
             for pat in _WORK_PATTERNS:

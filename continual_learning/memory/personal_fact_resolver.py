@@ -1,0 +1,704 @@
+"""Deterministic Personal Fact Resolver for CASSANDRA (M4.2.1).
+
+Answers direct factual questions about the user's own stored local memories
+deterministically from verified, active, non-expired SQLite records without
+relying on a 0.6B model to guess or risking identity hallucination.
+
+Guarantees:
+- Reads ONLY active, non-expired memories from ``MemoryManager``.
+- Re-validates values through ``MemoryPolicy`` (never bypasses privacy gates).
+- Never fabricates missing facts; responds honestly when a fact is unknown.
+- Never guesses when conflicting active records exist; asks user to clarify.
+- Concise, natural Indonesian responses with no unrelated emotional boilerplate.
+- Leaves complex personal questions and ordinary conversation untouched for
+  standard retrieval-augmented LLM inference.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Optional
+
+from continual_learning.memory.memory_manager import (
+    MemoryItem,
+    MemoryManager,
+    parse_iso_utc,
+)
+from continual_learning.memory.memory_policy import (
+    MemoryCategory,
+    MemoryPolicy,
+    MemoryStatus,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class PersonalFactIntent(str, Enum):
+    """Structured intents mapped directly to local SQLite memory keys/categories."""
+
+    PERSONAL_NAME_LOOKUP = "personal_name_lookup"
+    PERSONAL_IDENTITY_SUMMARY = "personal_identity_summary"
+    EDUCATION_INSTITUTION_LOOKUP = "education_institution_lookup"
+    EDUCATION_MAJOR_LOOKUP = "education_major_lookup"
+    WORK_ROLE_LOOKUP = "work_role_lookup"
+    LOCATION_LOOKUP = "location_lookup"
+    PROJECT_LOOKUP = "project_lookup"
+    PREFERENCE_LOOKUP = "preference_lookup"
+
+
+INTENT_TO_MEMORY_KEYS: dict[PersonalFactIntent, tuple[str, ...]] = {
+    PersonalFactIntent.PERSONAL_NAME_LOOKUP: ("profile.name",),
+    PersonalFactIntent.PERSONAL_IDENTITY_SUMMARY: (
+        "profile.name",
+        "profile.location",
+        "education.major",
+        "education.institution",
+        "education.current",
+        "work.role",
+    ),
+    PersonalFactIntent.EDUCATION_INSTITUTION_LOOKUP: (
+        "education.institution",
+        "education.current",
+    ),
+    PersonalFactIntent.EDUCATION_MAJOR_LOOKUP: (
+        "education.major",
+        "education.current",
+    ),
+    PersonalFactIntent.WORK_ROLE_LOOKUP: ("work.role",),
+    PersonalFactIntent.LOCATION_LOOKUP: ("profile.location",),
+    PersonalFactIntent.PROJECT_LOOKUP: ("project.*",),
+    PersonalFactIntent.PREFERENCE_LOOKUP: ("preference.*",),
+}
+
+
+@dataclass(frozen=True)
+class PersonalFactResolution:
+    """Outcome of attempting deterministic personal fact resolution."""
+
+    matched: bool
+    intent: Optional[PersonalFactIntent] = None
+    target_keys: tuple[str, ...] = ()
+    resolved_values: tuple[str, ...] = ()
+    memory_ids: tuple[str, ...] = ()
+    response_text: str = ""
+    status: str = "not_matched"  # 'not_matched', 'resolved', 'unknown', 'ambiguous_conflict'
+
+
+# --- Deterministic direct personal question patterns (Indonesian + English) ---
+# Deliberately scoped to direct fact recall so complex advice/reflective questions
+# ("menurutmu langkah kecil apa untuk proyekku?") continue to normal LLM + RAG.
+
+_NAME_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:tolong\s+|coba\s+|bisa\s+)?"
+        r"(?:sebut(?:in|kan)?\s+)?(?:siapa\s+(?:nama(?:ku|\s+(?:saya|aku))|namaku)"
+        r"|nama(?:ku|\s+(?:saya|aku))\s+siapa"
+        r"|(?:kamu\s+)?(?:masih\s+)?ingat\s+nama(?:ku|\s+(?:saya|aku))"
+        r"|what(?:'s|\s+is)\s+my\s+name"
+        r"|do\s+you\s+(?:know|remember)\s+my\s+name"
+        r"|tell\s+me\s+my\s+name)\s*[?!.]*\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+_IDENTITY_SUMMARY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:siapa\s+(?:aku|saya)(?:\s+ini)?|aku\s+(?:ini\s+)?siapa"
+        r"|who\s+am\s+i"
+        r"|apa\s+(?:saja\s+)?yang\s+kamu\s+(?:tahu|ingat|simpan)\s+tentang(?:ku|\s+(?:aku|saya))"
+        r"|what\s+do\s+you\s+(?:know|remember)\s+about\s+me)\s*[?!.]*\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+_INSTITUTION_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:tolong\s+|coba\s+)?(?:sebut(?:in|kan)?\s+)?"
+        r"(?:(?:aku|saya)\s+(?:kuliah|studi|belajar)\s+di\s*mana"
+        r"|di\s*mana\s+(?:aku|saya)\s+kuliah"
+        r"|(?:nama\s+)?(?:kampus|universitas|univ|institusi)(?:ku|\s+(?:saya|aku))\s+(?:apa|di\s*mana)"
+        r"|(?:apa|di\s*mana)\s+(?:nama\s+)?(?:kampus|universitas|univ)(?:ku|\s+(?:saya|aku))"
+        r"|where\s+do\s+i\s+study"
+        r"|what\s+(?:university|college|school)\s+do\s+i\s+(?:attend|go\s+to))\s*[?!.]*\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+_MAJOR_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:tolong\s+|coba\s+)?(?:sebut(?:in|kan)?\s+)?"
+        r"(?:(?:aku|saya)\s+(?:kuliah\s+)?(?:jurusan|prodi)\s+apa"
+        r"|(?:jurusan|prodi)(?:\s+kuliah)?(?:ku|\s+(?:saya|aku))\s+apa"
+        r"|apa\s+(?:jurusan|prodi)(?:\s+kuliah)?(?:ku|\s+(?:saya|aku))"
+        r"|what(?:'s|\s+is)\s+my\s+major"
+        r"|what\s+am\s+i\s+(?:studying|majoring\s+in))\s*[?!.]*\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+_WORK_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:tolong\s+|coba\s+)?(?:sebut(?:in|kan)?\s+)?"
+        r"(?:(?:aku|saya)\s+(?:bekerja|kerja)\s+(?:sebagai\s+)?apa"
+        r"|(?:pekerjaan|profesi)(?:ku|\s+(?:saya|aku))\s+apa"
+        r"|apa\s+(?:pekerjaan|profesi)(?:ku|\s+(?:saya|aku))"
+        r"|what(?:'s|\s+is)\s+my\s+job"
+        r"|what\s+do\s+i\s+do\s+for\s+(?:work|a\s+living))\s*[?!.]*\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+_LOCATION_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:(?:aku|saya)\s+tinggal\s+di\s*mana"
+        r"|di\s*mana\s+(?:aku|saya)\s+tinggal"
+        r"|domisili(?:ku|\s+(?:saya|aku))\s+di\s*mana"
+        r"|where\s+do\s+i\s+live)\s*[?!.]*\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+_PROJECT_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:tolong\s+|coba\s+)?(?:sebut(?:in|kan)?\s+)?"
+        r"(?:proyek\s+apa\s+yang\s+(?:sedang\s+|lagi\s+)?(?:aku|saya)\s+kerjakan"
+        r"|(?:aku|saya)\s+(?:sedang|lagi)\s+(?:mengerjakan|bikin|bangun)\s+proyek\s+apa"
+        r"|apa\s+proyek(?:ku|\s+(?:saya|aku))"
+        r"|what\s+projects?\s+am\s+i\s+working\s+on)\s*[?!.]*\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+_PREFERENCE_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:tolong\s+|coba\s+)?(?:sebut(?:in|kan)?\s+)?"
+        r"(?:apa\s+(?:saja\s+)?preferensi(?:\s+komunikasi)?(?:ku|\s+(?:saya|aku))"
+        r"|preferensi(?:\s+komunikasi)?(?:ku|\s+(?:saya|aku))\s+apa(?:\s+saja)?"
+        r"|gaya\s+(?:jawaban|komunikasi)\s+apa\s+yang\s+(?:aku|saya)\s+(?:suka|minta)"
+        r"|what\s+(?:communication\s+)?preferences?\s+have\s+i\s+stated)\s*[?!.]*\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+_LEGACY_EDU_SPLIT_RE = re.compile(
+    r"^\s*(?:jurusan\s+|prodi\s+)?(.+?)\s+(?:di|at)\s+([A-Za-z0-9][A-Za-z0-9\s.\-&']{1,60})\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_legacy_education_value(value: str) -> tuple[Optional[str], Optional[str]]:
+    """Safely parse legacy combined ``education.current`` values like 'teknik informatika di UDINUS'."""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return None, None
+    m = _LEGACY_EDU_SPLIT_RE.match(cleaned)
+    if m:
+        major_raw = m.group(1).strip(" ,.-")
+        inst_raw = m.group(2).strip(" ,.-")
+        if major_raw and inst_raw:
+            return major_raw, inst_raw
+    return None, None
+
+
+class PersonalFactResolver:
+    """Deterministically resolves direct personal identity/fact queries from SQLite."""
+
+    def __init__(
+        self,
+        manager: MemoryManager,
+        policy: Optional[MemoryPolicy] = None,
+    ) -> None:
+        self._manager = manager
+        self._policy = policy or manager.policy
+
+    @staticmethod
+    def detect_intent(user_message: str) -> Optional[PersonalFactIntent]:
+        """Classify whether a user message is a direct personal fact lookup question."""
+        text = (user_message or "").strip()
+        if not text or len(text) > 160:
+            return None
+
+        for intent, patterns in (
+            (PersonalFactIntent.PERSONAL_NAME_LOOKUP, _NAME_LOOKUP_PATTERNS),
+            (PersonalFactIntent.PERSONAL_IDENTITY_SUMMARY, _IDENTITY_SUMMARY_PATTERNS),
+            (PersonalFactIntent.EDUCATION_INSTITUTION_LOOKUP, _INSTITUTION_LOOKUP_PATTERNS),
+            (PersonalFactIntent.EDUCATION_MAJOR_LOOKUP, _MAJOR_LOOKUP_PATTERNS),
+            (PersonalFactIntent.WORK_ROLE_LOOKUP, _WORK_LOOKUP_PATTERNS),
+            (PersonalFactIntent.LOCATION_LOOKUP, _LOCATION_LOOKUP_PATTERNS),
+            (PersonalFactIntent.PROJECT_LOOKUP, _PROJECT_LOOKUP_PATTERNS),
+            (PersonalFactIntent.PREFERENCE_LOOKUP, _PREFERENCE_LOOKUP_PATTERNS),
+        ):
+            if any(pat.search(text) for pat in patterns):
+                return intent
+        return None
+
+    def _get_verified_active_items(
+        self,
+        *,
+        now_dt: datetime,
+        category: Optional[str] = None,
+        memory_key: Optional[str] = None,
+    ) -> list[MemoryItem]:
+        """Return ONLY active, non-expired, MemoryPolicy-compliant items."""
+        items = self._manager.list_memories(
+            category=category,
+            status=MemoryStatus.ACTIVE.value,
+            include_expired_sweep=True,
+            now_utc=now_dt,
+            limit=100,
+        )
+        verified: list[MemoryItem] = []
+        for item in items:
+            if memory_key is not None and item.memory_key != memory_key:
+                continue
+            if item.status != MemoryStatus.ACTIVE.value:
+                continue
+            if item.expires_at:
+                exp_dt = parse_iso_utc(item.expires_at)
+                if exp_dt is not None and exp_dt <= now_dt:
+                    continue
+            # Never bypass MemoryPolicy even if DB was modified externally
+            if self._policy.contains_sensitive_or_prohibited_content(
+                f"{item.memory_key}: {item.memory_value}"
+            ) is not None:
+                continue
+            if self._policy.is_temporary_emotion_only(item.memory_value, item.category):
+                continue
+            verified.append(item)
+        return verified
+
+    @staticmethod
+    def _detect_conflict(items: list[MemoryItem]) -> Optional[list[str]]:
+        """Return distinct values if multiple conflicting active records exist for one key."""
+        seen: dict[str, str] = {}
+        for item in items:
+            norm = re.sub(r"\s+", " ", item.memory_value.strip()).lower()
+            if norm not in seen:
+                seen[norm] = item.memory_value.strip()
+        if len(seen) > 1:
+            return list(seen.values())
+        return None
+
+    def _record_access(
+        self, memory_ids: tuple[str, ...], request_id: Optional[str]
+    ) -> None:
+        if not memory_ids:
+            return
+        try:
+            self._manager.record_memory_access(
+                memory_ids,
+                request_id=request_id,
+                access_type="personal_fact_lookup",
+                scores={mid: 1.0 for mid in memory_ids},
+            )
+        except Exception as exc:
+            logger.warning("Failed to record personal fact access log: %s", exc)
+
+    def resolve(
+        self,
+        user_message: str,
+        *,
+        request_id: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> PersonalFactResolution:
+        """Resolve a direct personal fact lookup deterministically from local SQLite."""
+        intent = self.detect_intent(user_message)
+        if intent is None:
+            return PersonalFactResolution(matched=False)
+
+        now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        target_keys = INTENT_TO_MEMORY_KEYS[intent]
+
+        # 1. Name lookup
+        if intent == PersonalFactIntent.PERSONAL_NAME_LOOKUP:
+            items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.name",
+            )
+            if not items:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    response_text="Aku belum menyimpan namamu di memori lokal saat ini.",
+                    status="unknown",
+                )
+            conflict = self._detect_conflict(items)
+            if conflict is not None:
+                joined = " atau ".join(f'"{v}"' for v in conflict[:3])
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=tuple(conflict),
+                    memory_ids=tuple(i.memory_id for i in items),
+                    response_text=(
+                        f"Ada lebih dari satu catatan nama di memori lokal ({joined}). "
+                        "Nama mana yang ingin kamu gunakan?"
+                    ),
+                    status="ambiguous_conflict",
+                )
+            name = items[0].memory_value.strip()
+            mids = (items[0].memory_id,)
+            self._record_access(mids, request_id)
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=(name,),
+                memory_ids=mids,
+                response_text=f"Namamu {name}.",
+                status="resolved",
+            )
+
+        # 2. Education institution lookup (supports direct key + legacy education.current)
+        if intent == PersonalFactIntent.EDUCATION_INSTITUTION_LOOKUP:
+            items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.EDUCATION.value,
+                memory_key="education.institution",
+            )
+            if items:
+                conflict = self._detect_conflict(items)
+                if conflict is not None:
+                    joined = " atau ".join(f'"{v}"' for v in conflict[:3])
+                    return PersonalFactResolution(
+                        matched=True,
+                        intent=intent,
+                        target_keys=target_keys,
+                        resolved_values=tuple(conflict),
+                        memory_ids=tuple(i.memory_id for i in items),
+                        response_text=(
+                            f"Ada beberapa catatan kampus yang berbeda di memori lokal ({joined}). "
+                            "Mana yang paling sesuai saat ini?"
+                        ),
+                        status="ambiguous_conflict",
+                    )
+                inst = items[0].memory_value.strip()
+                mids = (items[0].memory_id,)
+                self._record_access(mids, request_id)
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=(inst,),
+                    memory_ids=mids,
+                    response_text=f"Kamu kuliah di {inst}.",
+                    status="resolved",
+                )
+
+            # Safe fallback to legacy combined education.current record
+            legacy = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.EDUCATION.value,
+                memory_key="education.current",
+            )
+            for item in legacy:
+                _maj, inst = parse_legacy_education_value(item.memory_value)
+                if inst:
+                    mids = (item.memory_id,)
+                    self._record_access(mids, request_id)
+                    return PersonalFactResolution(
+                        matched=True,
+                        intent=intent,
+                        target_keys=target_keys,
+                        resolved_values=(inst,),
+                        memory_ids=mids,
+                        response_text=f"Kamu kuliah di {inst}.",
+                        status="resolved",
+                    )
+
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                response_text="Aku belum menyimpan informasi kampus atau tempat kuliahmu di memori lokal.",
+                status="unknown",
+            )
+
+        # 3. Education major lookup (supports direct key + legacy education.current)
+        if intent == PersonalFactIntent.EDUCATION_MAJOR_LOOKUP:
+            items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.EDUCATION.value,
+                memory_key="education.major",
+            )
+            if items:
+                conflict = self._detect_conflict(items)
+                if conflict is not None:
+                    joined = " atau ".join(f'"{v}"' for v in conflict[:3])
+                    return PersonalFactResolution(
+                        matched=True,
+                        intent=intent,
+                        target_keys=target_keys,
+                        resolved_values=tuple(conflict),
+                        memory_ids=tuple(i.memory_id for i in items),
+                        response_text=(
+                            f"Ada beberapa catatan jurusan yang berbeda di memori lokal ({joined}). "
+                            "Jurusan mana yang benar saat ini?"
+                        ),
+                        status="ambiguous_conflict",
+                    )
+                major = items[0].memory_value.strip()
+                mids = (items[0].memory_id,)
+                self._record_access(mids, request_id)
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=(major,),
+                    memory_ids=mids,
+                    response_text=f"Jurusan kuliahmu adalah {major}.",
+                    status="resolved",
+                )
+
+            legacy = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.EDUCATION.value,
+                memory_key="education.current",
+            )
+            for item in legacy:
+                maj, _inst = parse_legacy_education_value(item.memory_value)
+                if maj:
+                    mids = (item.memory_id,)
+                    self._record_access(mids, request_id)
+                    return PersonalFactResolution(
+                        matched=True,
+                        intent=intent,
+                        target_keys=target_keys,
+                        resolved_values=(maj,),
+                        memory_ids=mids,
+                        response_text=f"Jurusan kuliahmu adalah {maj}.",
+                        status="resolved",
+                    )
+
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                response_text="Aku belum menyimpan informasi jurusan kuliahmu di memori lokal.",
+                status="unknown",
+            )
+
+        # 4. Work role lookup
+        if intent == PersonalFactIntent.WORK_ROLE_LOOKUP:
+            items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.WORK.value,
+                memory_key="work.role",
+            )
+            if not items:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    response_text="Aku belum menyimpan informasi pekerjaanmu di memori lokal.",
+                    status="unknown",
+                )
+            conflict = self._detect_conflict(items)
+            if conflict is not None:
+                joined = " atau ".join(f'"{v}"' for v in conflict[:3])
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=tuple(conflict),
+                    memory_ids=tuple(i.memory_id for i in items),
+                    response_text=f"Ada beberapa catatan pekerjaan di memori lokal ({joined}). Mana yang aktif saat ini?",
+                    status="ambiguous_conflict",
+                )
+            role = items[0].memory_value.strip()
+            mids = (items[0].memory_id,)
+            self._record_access(mids, request_id)
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=(role,),
+                memory_ids=mids,
+                response_text=f"Berdasarkan memori lokal, pekerjaanmu adalah {role}.",
+                status="resolved",
+            )
+
+        # 5. Location lookup
+        if intent == PersonalFactIntent.LOCATION_LOOKUP:
+            items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.location",
+            )
+            if not items:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    response_text="Aku belum menyimpan informasi tempat tinggalmu di memori lokal.",
+                    status="unknown",
+                )
+            loc = items[0].memory_value.strip()
+            mids = (items[0].memory_id,)
+            self._record_access(mids, request_id)
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=(loc,),
+                memory_ids=mids,
+                response_text=f"Berdasarkan memori lokal, kamu tinggal di {loc}.",
+                status="resolved",
+            )
+
+        # 6. Active projects lookup
+        if intent == PersonalFactIntent.PROJECT_LOOKUP:
+            items = self._get_verified_active_items(
+                now_dt=now_dt, category=MemoryCategory.PROJECT.value
+            )
+            if not items:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    response_text="Aku belum menyimpan catatan proyek yang sedang kamu kerjakan di memori lokal.",
+                    status="unknown",
+                )
+            vals = tuple(i.memory_value.strip() for i in items[:4])
+            mids = tuple(i.memory_id for i in items[:4])
+            self._record_access(mids, request_id)
+            if len(vals) == 1:
+                text = f"Proyek yang tercatat sedang kamu kerjakan adalah {vals[0]}."
+            else:
+                listed = "; ".join(vals)
+                text = f"Proyek yang tercatat di memori lokal: {listed}."
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=vals,
+                memory_ids=mids,
+                response_text=text,
+                status="resolved",
+            )
+
+        # 7. Communication preferences lookup
+        if intent == PersonalFactIntent.PREFERENCE_LOOKUP:
+            items = self._get_verified_active_items(
+                now_dt=now_dt, category=MemoryCategory.PREFERENCE.value
+            )
+            if not items:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    response_text="Aku belum menyimpan preferensi komunikasi khusus di memori lokal.",
+                    status="unknown",
+                )
+            vals = tuple(i.memory_value.strip() for i in items[:4])
+            mids = tuple(i.memory_id for i in items[:4])
+            self._record_access(mids, request_id)
+            listed = "; ".join(vals)
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=vals,
+                memory_ids=mids,
+                response_text=f"Preferensi komunikasi yang tersimpan di memori lokal: {listed}.",
+                status="resolved",
+            )
+
+        # 8. Identity summary ("siapa aku?" / "who am i?")
+        if intent == PersonalFactIntent.PERSONAL_IDENTITY_SUMMARY:
+            all_active = self._get_verified_active_items(now_dt=now_dt)
+            by_key: dict[str, list[MemoryItem]] = {}
+            for item in all_active:
+                by_key.setdefault(item.memory_key, []).append(item)
+
+            parts: list[str] = []
+            used_ids: list[str] = []
+            used_vals: list[str] = []
+
+            if "profile.name" in by_key:
+                conflict = self._detect_conflict(by_key["profile.name"])
+                if conflict is not None:
+                    joined = " atau ".join(f'"{v}"' for v in conflict[:3])
+                    return PersonalFactResolution(
+                        matched=True,
+                        intent=intent,
+                        target_keys=target_keys,
+                        resolved_values=tuple(conflict),
+                        memory_ids=tuple(i.memory_id for i in by_key["profile.name"]),
+                        response_text=(
+                            f"Ada lebih dari satu catatan nama di memori lokal ({joined}). "
+                            "Nama mana yang benar?"
+                        ),
+                        status="ambiguous_conflict",
+                    )
+                item = by_key["profile.name"][0]
+                parts.append(f"namamu {item.memory_value.strip()}")
+                used_ids.append(item.memory_id)
+                used_vals.append(item.memory_value.strip())
+
+            major_val: Optional[str] = None
+            inst_val: Optional[str] = None
+            if "education.major" in by_key:
+                item = by_key["education.major"][0]
+                major_val = item.memory_value.strip()
+                used_ids.append(item.memory_id)
+                used_vals.append(major_val)
+            if "education.institution" in by_key:
+                item = by_key["education.institution"][0]
+                inst_val = item.memory_value.strip()
+                used_ids.append(item.memory_id)
+                used_vals.append(inst_val)
+            if major_val is None and inst_val is None and "education.current" in by_key:
+                item = by_key["education.current"][0]
+                parts.append(f"kuliah {item.memory_value.strip()}")
+                used_ids.append(item.memory_id)
+                used_vals.append(item.memory_value.strip())
+            elif major_val and inst_val:
+                parts.append(f"mahasiswa jurusan {major_val} di {inst_val}")
+            elif major_val:
+                parts.append(f"jurusan {major_val}")
+            elif inst_val:
+                parts.append(f"kuliah di {inst_val}")
+
+            if "work.role" in by_key:
+                item = by_key["work.role"][0]
+                parts.append(f"bekerja sebagai {item.memory_value.strip()}")
+                used_ids.append(item.memory_id)
+                used_vals.append(item.memory_value.strip())
+
+            if "profile.location" in by_key:
+                item = by_key["profile.location"][0]
+                parts.append(f"tinggal di {item.memory_value.strip()}")
+                used_ids.append(item.memory_id)
+                used_vals.append(item.memory_value.strip())
+
+            if not parts:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    response_text="Aku belum menyimpan informasi identitas pribadimu di memori lokal.",
+                    status="unknown",
+                )
+
+            mids_tuple = tuple(dict.fromkeys(used_ids))
+            self._record_access(mids_tuple, request_id)
+            summary = ", ".join(parts)
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=tuple(used_vals),
+                memory_ids=mids_tuple,
+                response_text=f"Berdasarkan memori lokal yang tersimpan: {summary}.",
+                status="resolved",
+            )
+
+        return PersonalFactResolution(matched=False)

@@ -265,7 +265,9 @@ class ModelMonitor:
 
             avail_ram = available_system_ram_mb
             if avail_ram is None:
-                snap = measure_memory_snapshot(torch_module=torch_module)
+                snap = measure_memory_snapshot(
+                    torch_module=torch_module, allow_import=False
+                )
                 avail_ram = snap.ram_available_mb
 
             tps = tokens_per_second
