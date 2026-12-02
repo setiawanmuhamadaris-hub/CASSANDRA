@@ -270,6 +270,11 @@ class ExperienceStore:
             # Non-destructive Milestone 4 monitoring & model registry migration
             self._apply_monitoring_migrations(conn)
 
+            # Non-destructive Milestone 4.2 personal memory migration
+            from continual_learning.memory.memory_manager import apply_memory_migrations
+
+            apply_memory_migrations(conn)
+
     @staticmethod
     def _apply_monitoring_migrations(conn: sqlite3.Connection) -> None:
         """Apply non-destructive M4 monitoring & model registry tables/columns."""

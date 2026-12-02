@@ -65,6 +65,7 @@ class InferenceResult:
     request_id: str = ""
     adapter_sha256: Optional[str] = None
     tokens_per_second: Optional[float] = None
+    retrieved_memory_ids: tuple[str, ...] = ()
 
 
 class InferenceEngine:
@@ -76,6 +77,7 @@ class InferenceEngine:
         prompt_manager: Optional[PromptManager] = None,
         safety_guard: Optional[SafetyGuard] = None,
         monitor: Optional[ModelMonitor] = None,
+        memory_retriever: Optional[Any] = None,
         max_new_tokens: int = 256,
         temperature: float = 0.7,
         top_p: float = 0.8,
@@ -84,11 +86,13 @@ class InferenceEngine:
         do_sample: bool = True,
         critical_min_free_ram_mb: float = 64.0,
         critical_min_free_vram_mb: float = 256.0,
+        max_memory_context_tokens: int = 220,
     ) -> None:
         self._loader = model_loader
         self._prompt_manager = prompt_manager or PromptManager()
         self._safety = safety_guard or SafetyGuard()
         self._monitor = monitor
+        self._memory_retriever = memory_retriever
         self._max_new_tokens = max(16, int(max_new_tokens))
         self._temperature = float(temperature)
         self._top_p = float(top_p)
@@ -97,6 +101,7 @@ class InferenceEngine:
         self._do_sample = bool(do_sample)
         self._critical_min_free_ram_mb = float(critical_min_free_ram_mb)
         self._critical_min_free_vram_mb = float(critical_min_free_vram_mb)
+        self._max_memory_context_tokens = max(48, int(max_memory_context_tokens))
         self._inference_lock = threading.Lock()
 
     @classmethod
@@ -105,10 +110,12 @@ class InferenceEngine:
         model_loader: ModelLoader,
         config: Optional[dict[str, Any]] = None,
         monitor: Optional[ModelMonitor] = None,
+        memory_retriever: Optional[Any] = None,
     ) -> "InferenceEngine":
         """Create an InferenceEngine configured from app_config.json."""
         cfg = config or {}
         inf_cfg = cfg.get("inference", {})
+        mem_cfg = cfg.get("memory", {})
         prompt_manager = PromptManager(
             max_prompt_tokens=int(inf_cfg.get("max_prompt_tokens", 2048)),
             max_history_messages=int(inf_cfg.get("max_history_messages", 16)),
@@ -118,13 +125,19 @@ class InferenceEngine:
             prompt_manager=prompt_manager,
             safety_guard=SafetyGuard(),
             monitor=monitor,
+            memory_retriever=memory_retriever,
             max_new_tokens=int(inf_cfg.get("max_new_tokens", 256)),
             temperature=float(inf_cfg.get("temperature", 0.7)),
             top_p=float(inf_cfg.get("top_p", 0.8)),
             top_k=int(inf_cfg.get("top_k", 20)),
             repetition_penalty=float(inf_cfg.get("repetition_penalty", 1.08)),
             do_sample=bool(inf_cfg.get("do_sample", True)),
+            max_memory_context_tokens=int(mem_cfg.get("max_context_tokens", 220)),
         )
+
+    @property
+    def memory_retriever(self) -> Optional[Any]:
+        return self._memory_retriever
 
     @property
     def monitor(self) -> Optional[ModelMonitor]:
@@ -285,12 +298,35 @@ class InferenceEngine:
             if status_callback is not None:
                 status_callback("CASSANDRA sedang menyusun respons...")
 
-            # 3. Build bounded Qwen3 non-thinking Indonesian prompt
+            # 3. Retrieve relevant bounded personal memories locally (fail-safe)
+            memory_context_block: Optional[str] = None
+            retrieved_memory_ids: tuple[str, ...] = ()
+            if self._memory_retriever is not None:
+                try:
+                    retrieval = self._memory_retriever.retrieve(
+                        cleaned_message,
+                        request_id=request_id,
+                        max_context_tokens=self._max_memory_context_tokens,
+                        tokenizer=tokenizer,
+                    )
+                    if retrieval.context_block:
+                        memory_context_block = retrieval.context_block
+                        retrieved_memory_ids = retrieval.memory_ids
+                except Exception as exc:
+                    logger.warning(
+                        "Personal memory retrieval skipped safely (%s): %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+
+            # 4. Build bounded Qwen3 non-thinking Indonesian prompt
             built = self._prompt_manager.build_prompt(
                 user_message=cleaned_message,
                 history=history,
                 tokenizer=tokenizer,
                 extra_safety_note=assessment.extra_system_instruction,
+                memory_context=memory_context_block,
+                max_memory_tokens=self._max_memory_context_tokens,
             )
 
             torch_module = self._loader._get_torch()
@@ -430,11 +466,12 @@ class InferenceEngine:
                 )
 
                 logger.info(
-                    "Local inference done | req=%s model=%s prompt_tok=%d gen_tok=%d latency=%.1f ms peak_vram=%.1f MiB safety_post_ok=%s",
+                    "Local inference done | req=%s model=%s prompt_tok=%d gen_tok=%d mem_hits=%d latency=%.1f ms peak_vram=%.1f MiB safety_post_ok=%s",
                     request_id[:8],
                     active_model_id,
                     prompt_token_count,
                     generated_token_count,
+                    len(retrieved_memory_ids),
                     gen_elapsed_ms,
                     peak_vram_mb or 0.0,
                     post_check.passed,
@@ -468,6 +505,7 @@ class InferenceEngine:
                     request_id=request_id,
                     adapter_sha256=adapter_sha256,
                     tokens_per_second=tps,
+                    retrieved_memory_ids=retrieved_memory_ids,
                 )
 
             except Exception as exc:

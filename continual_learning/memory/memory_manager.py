@@ -1,0 +1,1406 @@
+"""Unified SQLite Personal Memory Manager and non-destructive M4.2 migration.
+
+Uses CASSANDRA's existing ``data/cassandra.db`` database and ``experience_store.py``
+conventions (WAL mode, parameterized SQL, explicit transactions with rollback,
+and versioned non-destructive migrations). Never modifies or deletes M3/M4 tables.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator, Optional, Sequence
+
+from continual_learning.experience_store import DEFAULT_DB_PATH, utc_now_iso
+from continual_learning.memory.memory_policy import (
+    VALID_MEMORY_CATEGORIES,
+    VALID_MEMORY_STATUSES,
+    MemoryCategory,
+    MemoryPolicy,
+    MemoryStatus,
+    PrivacyClass,
+)
+
+logger = logging.getLogger(__name__)
+
+CURRENT_MEMORY_SCHEMA_VERSION = 1
+
+_WS_RE = re.compile(r"\s+")
+
+# Setting keys persisted in memory_settings table
+SETTING_AUTO_MEMORY_ENABLED = "auto_memory_enabled"
+SETTING_TEMP_EXPIRY_DAYS = "temp_memory_expiry_days"
+SETTING_ADAPTIVE_GREETING_ENABLED = "adaptive_greeting_enabled"
+SETTING_GREETING_COOLDOWN_MINUTES = "greeting_cooldown_minutes"
+SETTING_LAST_GREETING_AT = "last_greeting_at"
+SETTING_LAST_GREETING_MODE = "last_greeting_mode"
+
+
+class MemoryStoreError(RuntimeError):
+    """Base error for Personal Memory persistence operations."""
+
+
+class MemoryPolicyRejectedError(MemoryStoreError, ValueError):
+    """Raised when a memory write violates MemoryPolicy."""
+
+    def __init__(self, reason_code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason_code = reason_code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class MemoryItem:
+    """Persisted personal memory record in SQLite."""
+
+    memory_id: str
+    category: str
+    memory_key: str
+    memory_value: str
+    source_request_id: Optional[str]
+    confidence: float
+    importance: float
+    created_at: str
+    updated_at: str
+    last_accessed_at: Optional[str]
+    expires_at: Optional[str]
+    status: str
+    extraction_method: str
+    privacy_class: str
+
+
+@dataclass(frozen=True)
+class MemoryCandidate:
+    """Structured candidate produced by MemoryExtractor before policy & storage."""
+
+    category: str
+    memory_key: str
+    memory_value: str
+    confidence: float
+    importance: float = 0.5
+    source_request_id: Optional[str] = None
+    expires_at: Optional[str] = None
+    extraction_method: str = "rule_structured"
+    source_utterance: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class MemoryHistoryEntry:
+    """Local audit history entry for memory creation/updates/deletions."""
+
+    history_id: str
+    memory_id: str
+    action: str
+    old_value: Optional[str]
+    new_value: Optional[str]
+    old_status: Optional[str]
+    new_status: Optional[str]
+    source_request_id: Optional[str]
+    reason: str
+    timestamp: str
+
+
+@dataclass(frozen=True)
+class MemorySaveOutcome:
+    """Result of attempting to persist a single MemoryCandidate."""
+
+    action: str  # 'created', 'updated', 'duplicate', 'rejected_policy', 'rejected_low_confidence'
+    memory: Optional[MemoryItem] = None
+    superseded_memory_id: Optional[str] = None
+    reason_code: str = ""
+    reason_detail: str = ""
+
+
+@dataclass(frozen=True)
+class ConversationSummary:
+    """Bounded local conversation summary (non-clinical, privacy-filtered)."""
+
+    summary_id: str
+    session_id: str
+    summary_text: str
+    topics: tuple[str, ...]
+    turn_count: int
+    created_at: str
+    updated_at: str
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", (text or "").strip()).lower()
+
+
+def compute_memory_content_hash(category: str, memory_key: str, memory_value: str) -> str:
+    payload = f"{_norm(category)}||{_norm(memory_key)}||{_norm(memory_value)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def parse_iso_utc(ts: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC datetime."""
+    if not ts or not ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def sqlite_supports_fts5(conn: sqlite3.Connection) -> bool:
+    """Return True if the active SQLite build supports FTS5 virtual tables."""
+    try:
+        opts = [str(r[0]) for r in conn.execute("PRAGMA compile_options").fetchall()]
+        return any("FTS5" in o.upper() for o in opts)
+    except sqlite3.Error:
+        return False
+
+
+def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
+    """Apply non-destructive M4.2 Personal Memory tables, indexes, and FTS5 table.
+
+    Returns True if FTS5 table is active, False if running in fallback mode.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS memory_schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+    row = conn.execute(
+        "SELECT COALESCE(MAX(version), 0) AS v FROM memory_schema_migrations"
+    ).fetchone()
+    mem_ver = int(row[0]) if row is not None else 0
+
+    fts5_ready = False
+    if mem_ver < CURRENT_MEMORY_SCHEMA_VERSION:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_items (
+                memory_id TEXT PRIMARY KEY,
+                category TEXT NOT NULL
+                    CHECK(category IN (
+                        'profile', 'education', 'work', 'project',
+                        'goal', 'preference', 'routine', 'temporary_context'
+                    )),
+                memory_key TEXT NOT NULL,
+                memory_value TEXT NOT NULL,
+                source_request_id TEXT,
+                confidence REAL NOT NULL CHECK(confidence >= 0.0 AND confidence <= 1.0),
+                importance REAL NOT NULL DEFAULT 0.5 CHECK(importance >= 0.0 AND importance <= 1.0),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_accessed_at TEXT,
+                expires_at TEXT,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK(status IN ('active', 'archived', 'expired', 'deleted', 'superseded')),
+                extraction_method TEXT NOT NULL DEFAULT 'rule_structured',
+                privacy_class TEXT NOT NULL DEFAULT 'personal_local'
+                    CHECK(privacy_class IN ('personal_local', 'ephemeral_local', 'user_edited_local')),
+                content_hash TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_items_category ON memory_items (category)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_items_status ON memory_items (status)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_items_updated_at ON memory_items (updated_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_items_expires_at ON memory_items (expires_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_items_memory_key ON memory_items (memory_key)"
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_memory_items_cat_key_status
+            ON memory_items (category, memory_key, status)
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_history (
+                history_id TEXT PRIMARY KEY,
+                memory_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                old_value TEXT,
+                new_value TEXT,
+                old_status TEXT,
+                new_status TEXT,
+                source_request_id TEXT,
+                reason TEXT NOT NULL DEFAULT '',
+                timestamp TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_history_memory_id ON memory_history (memory_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_history_timestamp ON memory_history (timestamp)"
+        )
+
+        # Metadata-only extraction telemetry (NEVER stores rejected sensitive text)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_extraction_events (
+                event_id TEXT PRIMARY KEY,
+                source_request_id TEXT,
+                timestamp TEXT NOT NULL,
+                extraction_method TEXT NOT NULL,
+                status TEXT NOT NULL,
+                candidates_found INTEGER NOT NULL DEFAULT 0,
+                saved_count INTEGER NOT NULL DEFAULT 0,
+                updated_count INTEGER NOT NULL DEFAULT 0,
+                duplicate_count INTEGER NOT NULL DEFAULT 0,
+                rejected_policy_count INTEGER NOT NULL DEFAULT 0,
+                rejected_low_confidence_count INTEGER NOT NULL DEFAULT 0,
+                latency_ms REAL NOT NULL DEFAULT 0.0,
+                error_type TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_memory_extraction_events_ts
+            ON memory_extraction_events (timestamp)
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_summaries (
+                summary_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                summary_text TEXT NOT NULL,
+                topics_json TEXT NOT NULL DEFAULT '[]',
+                turn_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_conversation_summaries_session
+            ON conversation_summaries (session_id, updated_at)
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_access_logs (
+                access_id TEXT PRIMARY KEY,
+                memory_id TEXT NOT NULL,
+                request_id TEXT,
+                access_type TEXT NOT NULL,
+                relevance_score REAL,
+                timestamp TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_memory_access_logs_memory_ts
+            ON memory_access_logs (memory_id, timestamp)
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+
+        if sqlite_supports_fts5(conn):
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts
+                    USING fts5(
+                        memory_id UNINDEXED,
+                        category,
+                        memory_key,
+                        memory_value,
+                        tokenize='unicode61 remove_diacritics 2'
+                    )
+                    """
+                )
+                fts5_ready = True
+            except sqlite3.OperationalError as exc:
+                logger.warning("FTS5 virtual table unavailable; using fallback queries: %s", exc)
+                fts5_ready = False
+
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (CURRENT_MEMORY_SCHEMA_VERSION, utc_now_iso()),
+        )
+        logger.info(
+            "Applied non-destructive M4.2 Personal Memory SQLite migration v1 (fts5=%s).",
+            fts5_ready,
+        )
+    else:
+        row_fts = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='memory_items_fts'"
+        ).fetchone()
+        fts5_ready = row_fts is not None
+
+    return fts5_ready
+
+
+class MemoryManager:
+    """Local-first personal memory store backed by ``data/cassandra.db``."""
+
+    def __init__(
+        self,
+        db_path: Optional[Path | str] = None,
+        policy: Optional[MemoryPolicy] = None,
+        default_temp_expiry_days: int = 7,
+        auto_memory_enabled_default: bool = True,
+        adaptive_greeting_enabled_default: bool = True,
+        greeting_cooldown_minutes_default: int = 180,
+    ) -> None:
+        self._db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._policy = policy or MemoryPolicy()
+        self._default_temp_expiry_days = max(1, int(default_temp_expiry_days))
+        self._auto_memory_default = bool(auto_memory_enabled_default)
+        self._adaptive_greeting_default = bool(adaptive_greeting_enabled_default)
+        self._greeting_cooldown_default = max(0, int(greeting_cooldown_minutes_default))
+        self._fts5_available = False
+        self._initialize()
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    @property
+    def policy(self) -> MemoryPolicy:
+        return self._policy
+
+    @property
+    def fts5_available(self) -> bool:
+        return self._fts5_available
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self._db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _initialize(self) -> None:
+        with self._transaction() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            self._fts5_available = apply_memory_migrations(conn)
+            self._ensure_default_settings(conn)
+
+    def _ensure_default_settings(self, conn: sqlite3.Connection) -> None:
+        now = utc_now_iso()
+        defaults = {
+            SETTING_AUTO_MEMORY_ENABLED: "true" if self._auto_memory_default else "false",
+            SETTING_TEMP_EXPIRY_DAYS: str(self._default_temp_expiry_days),
+            SETTING_ADAPTIVE_GREETING_ENABLED: (
+                "true" if self._adaptive_greeting_default else "false"
+            ),
+            SETTING_GREETING_COOLDOWN_MINUTES: str(self._greeting_cooldown_default),
+        }
+        for key, value in defaults.items():
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO memory_settings (setting_key, setting_value, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (key, value, now),
+            )
+
+    def get_memory_schema_version(self) -> int:
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM memory_schema_migrations"
+            ).fetchone()
+            return int(row["v"]) if row is not None else 0
+
+    # ------------------------------------------------------------------
+    # User-controlled settings (pause/resume, expiry, adaptive greeting)
+    # ------------------------------------------------------------------
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT setting_value FROM memory_settings WHERE setting_key = ?",
+                (key,),
+            ).fetchone()
+            return str(row["setting_value"]) if row is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_settings (setting_key, setting_value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(setting_key) DO UPDATE SET
+                    setting_value = excluded.setting_value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, str(value), utc_now_iso()),
+            )
+
+    def is_auto_memory_enabled(self) -> bool:
+        val = self.get_setting(SETTING_AUTO_MEMORY_ENABLED, "true")
+        return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+    def pause_auto_memory(self) -> None:
+        """Pause automatic personal memory storage (user retains full control)."""
+        self.set_setting(SETTING_AUTO_MEMORY_ENABLED, "false")
+        logger.info("Automatic personal memory storage paused by user.")
+
+    def resume_auto_memory(self) -> None:
+        """Resume automatic personal memory storage."""
+        self.set_setting(SETTING_AUTO_MEMORY_ENABLED, "true")
+        logger.info("Automatic personal memory storage resumed by user.")
+
+    def get_temp_expiry_days(self) -> int:
+        raw = self.get_setting(SETTING_TEMP_EXPIRY_DAYS, str(self._default_temp_expiry_days))
+        try:
+            return max(1, min(365, int(str(raw))))
+        except (TypeError, ValueError):
+            return self._default_temp_expiry_days
+
+    def set_temp_expiry_days(self, days: int) -> int:
+        clamped = max(1, min(365, int(days)))
+        self.set_setting(SETTING_TEMP_EXPIRY_DAYS, str(clamped))
+        return clamped
+
+    def is_adaptive_greeting_enabled(self) -> bool:
+        val = self.get_setting(SETTING_ADAPTIVE_GREETING_ENABLED, "true")
+        return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+    def set_adaptive_greeting_enabled(self, enabled: bool) -> None:
+        self.set_setting(SETTING_ADAPTIVE_GREETING_ENABLED, "true" if enabled else "false")
+
+    def get_greeting_cooldown_minutes(self) -> int:
+        raw = self.get_setting(
+            SETTING_GREETING_COOLDOWN_MINUTES, str(self._greeting_cooldown_default)
+        )
+        try:
+            return max(0, min(10080, int(str(raw))))
+        except (TypeError, ValueError):
+            return self._greeting_cooldown_default
+
+    def set_greeting_cooldown_minutes(self, minutes: int) -> int:
+        clamped = max(0, min(10080, int(minutes)))
+        self.set_setting(SETTING_GREETING_COOLDOWN_MINUTES, str(clamped))
+        return clamped
+
+    def get_last_greeting_info(self) -> tuple[Optional[str], Optional[str]]:
+        return (
+            self.get_setting(SETTING_LAST_GREETING_AT),
+            self.get_setting(SETTING_LAST_GREETING_MODE),
+        )
+
+    def record_greeting_shown(self, mode: str, timestamp: Optional[str] = None) -> None:
+        ts = timestamp or utc_now_iso()
+        self.set_setting(SETTING_LAST_GREETING_AT, ts)
+        self.set_setting(SETTING_LAST_GREETING_MODE, mode)
+
+    # ------------------------------------------------------------------
+    # Internal helpers (row mapping, FTS5 sync, audit history)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_item(row: sqlite3.Row) -> MemoryItem:
+        return MemoryItem(
+            memory_id=str(row["memory_id"]),
+            category=str(row["category"]),
+            memory_key=str(row["memory_key"]),
+            memory_value=str(row["memory_value"]),
+            source_request_id=row["source_request_id"],
+            confidence=float(row["confidence"]),
+            importance=float(row["importance"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            last_accessed_at=row["last_accessed_at"],
+            expires_at=row["expires_at"],
+            status=str(row["status"]),
+            extraction_method=str(row["extraction_method"]),
+            privacy_class=str(row["privacy_class"]),
+        )
+
+    def _fts_upsert(
+        self,
+        conn: sqlite3.Connection,
+        memory_id: str,
+        category: str,
+        memory_key: str,
+        memory_value: str,
+        status: str,
+    ) -> None:
+        if not self._fts5_available:
+            return
+        try:
+            conn.execute("DELETE FROM memory_items_fts WHERE memory_id = ?", (memory_id,))
+            if status == MemoryStatus.ACTIVE.value:
+                conn.execute(
+                    """
+                    INSERT INTO memory_items_fts (memory_id, category, memory_key, memory_value)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (memory_id, category, memory_key, memory_value),
+                )
+        except sqlite3.Error as exc:
+            logger.warning("FTS5 sync skipped (%s); falling back to structured query.", exc)
+            self._fts5_available = False
+
+    @staticmethod
+    def _insert_history(
+        conn: sqlite3.Connection,
+        *,
+        memory_id: str,
+        action: str,
+        old_value: Optional[str],
+        new_value: Optional[str],
+        old_status: Optional[str],
+        new_status: Optional[str],
+        source_request_id: Optional[str],
+        reason: str,
+        timestamp: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO memory_history (
+                history_id, memory_id, action, old_value, new_value,
+                old_status, new_status, source_request_id, reason, timestamp
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid.uuid4()),
+                memory_id,
+                action,
+                old_value,
+                new_value,
+                old_status,
+                new_status,
+                source_request_id,
+                reason,
+                timestamp,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Core memory CRUD, duplicate detection, conflict resolution, expiry
+    # ------------------------------------------------------------------
+
+    def save_candidate(
+        self,
+        candidate: MemoryCandidate,
+        *,
+        allow_user_manual_edit: bool = False,
+        now_utc: Optional[datetime] = None,
+    ) -> MemorySaveOutcome:
+        """Validate and persist a candidate memory with dedup & conflict handling.
+
+        - Exact normalized duplicate (same category + key + value) -> ``duplicate``
+        - Same active ``(category, memory_key)`` with different value ->
+          prefers explicit newer statement, updates/supersedes cleanly, and
+          writes a local ``memory_history`` audit record.
+        - Temporary context without explicit ``expires_at`` automatically gets
+          ``now + temp_memory_expiry_days``.
+        """
+        decision = self._policy.evaluate(
+            category=candidate.category,
+            memory_key=candidate.memory_key,
+            memory_value=candidate.memory_value,
+            confidence=candidate.confidence,
+            source_utterance=candidate.source_utterance,
+            allow_user_manual_edit=allow_user_manual_edit,
+        )
+        if not decision.allowed:
+            action = (
+                "rejected_low_confidence"
+                if decision.reason_code == "low_confidence"
+                else "rejected_policy"
+            )
+            return MemorySaveOutcome(
+                action=action,
+                reason_code=decision.reason_code,
+                reason_detail=decision.reason_detail,
+            )
+
+        category = candidate.category.strip().lower()
+        memory_key = _norm(candidate.memory_key)
+        memory_value = _WS_RE.sub(" ", candidate.memory_value.strip())
+        confidence = round(max(0.0, min(1.0, float(candidate.confidence))), 4)
+        importance = round(max(0.0, min(1.0, float(candidate.importance))), 4)
+        now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="microseconds")
+
+        expires_at = candidate.expires_at
+        if category == MemoryCategory.TEMPORARY_CONTEXT.value and not expires_at:
+            expiry_days = self.get_temp_expiry_days()
+            expires_at = (now_dt + timedelta(days=expiry_days)).isoformat(
+                timespec="microseconds"
+            )
+
+        content_hash = compute_memory_content_hash(category, memory_key, memory_value)
+
+        with self._transaction() as conn:
+            # 1. Sweep expired memories first so expired keys don't falsely conflict
+            self._expire_stale_in_tx(conn, now_dt=now_dt, now_iso=now_iso)
+
+            # 2. Exact duplicate check against active items
+            dup_row = conn.execute(
+                """
+                SELECT * FROM memory_items
+                WHERE status = 'active' AND content_hash = ?
+                LIMIT 1
+                """,
+                (content_hash,),
+            ).fetchone()
+            if dup_row is not None:
+                # Refresh updated_at / confidence if higher without creating a duplicate row
+                existing = self._row_to_item(dup_row)
+                if confidence > existing.confidence:
+                    conn.execute(
+                        """
+                        UPDATE memory_items
+                        SET confidence = ?, updated_at = ?
+                        WHERE memory_id = ?
+                        """,
+                        (confidence, now_iso, existing.memory_id),
+                    )
+                    updated_row = conn.execute(
+                        "SELECT * FROM memory_items WHERE memory_id = ?",
+                        (existing.memory_id,),
+                    ).fetchone()
+                    existing = self._row_to_item(updated_row)
+                return MemorySaveOutcome(
+                    action="duplicate",
+                    memory=existing,
+                    reason_code="duplicate_skipped",
+                    reason_detail="Memori identik sudah tersimpan.",
+                )
+
+            # 3. Conflict detection: active record with same (category, memory_key)
+            conflict_row = conn.execute(
+                """
+                SELECT * FROM memory_items
+                WHERE status = 'active' AND category = ? AND memory_key = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (category, memory_key),
+            ).fetchone()
+
+            if conflict_row is not None:
+                old_item = self._row_to_item(conflict_row)
+                # Prefer explicit newer statement: update in place & record audit trail
+                # while keeping conflict traceability in memory_history.
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET memory_value = ?,
+                        source_request_id = COALESCE(?, source_request_id),
+                        confidence = ?,
+                        importance = ?,
+                        updated_at = ?,
+                        expires_at = ?,
+                        extraction_method = ?,
+                        privacy_class = ?,
+                        content_hash = ?
+                    WHERE memory_id = ?
+                    """,
+                    (
+                        memory_value,
+                        candidate.source_request_id,
+                        confidence,
+                        max(importance, old_item.importance),
+                        now_iso,
+                        expires_at,
+                        candidate.extraction_method,
+                        decision.privacy_class,
+                        content_hash,
+                        old_item.memory_id,
+                    ),
+                )
+                self._fts_upsert(
+                    conn,
+                    old_item.memory_id,
+                    category,
+                    memory_key,
+                    memory_value,
+                    MemoryStatus.ACTIVE.value,
+                )
+                self._insert_history(
+                    conn,
+                    memory_id=old_item.memory_id,
+                    action="conflict_updated",
+                    old_value=old_item.memory_value,
+                    new_value=memory_value,
+                    old_status=old_item.status,
+                    new_status=MemoryStatus.ACTIVE.value,
+                    source_request_id=candidate.source_request_id,
+                    reason="Pernyataan terbaru pengguna menggantikan fakta sebelumnya.",
+                    timestamp=now_iso,
+                )
+                refreshed = conn.execute(
+                    "SELECT * FROM memory_items WHERE memory_id = ?",
+                    (old_item.memory_id,),
+                ).fetchone()
+                return MemorySaveOutcome(
+                    action="updated",
+                    memory=self._row_to_item(refreshed),
+                    superseded_memory_id=old_item.memory_id,
+                    reason_code="conflict_resolved_newer",
+                    reason_detail="Memori diperbarui dengan pernyataan terbaru.",
+                )
+
+            # 4. Insert new memory record
+            memory_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO memory_items (
+                    memory_id, category, memory_key, memory_value,
+                    source_request_id, confidence, importance,
+                    created_at, updated_at, last_accessed_at, expires_at,
+                    status, extraction_method, privacy_class, content_hash
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'active', ?, ?, ?)
+                """,
+                (
+                    memory_id,
+                    category,
+                    memory_key,
+                    memory_value,
+                    candidate.source_request_id,
+                    confidence,
+                    importance,
+                    now_iso,
+                    now_iso,
+                    expires_at,
+                    candidate.extraction_method,
+                    decision.privacy_class,
+                    content_hash,
+                ),
+            )
+            self._fts_upsert(
+                conn,
+                memory_id,
+                category,
+                memory_key,
+                memory_value,
+                MemoryStatus.ACTIVE.value,
+            )
+            self._insert_history(
+                conn,
+                memory_id=memory_id,
+                action="created",
+                old_value=None,
+                new_value=memory_value,
+                old_status=None,
+                new_status=MemoryStatus.ACTIVE.value,
+                source_request_id=candidate.source_request_id,
+                reason=f"Disimpan ({candidate.extraction_method}).",
+                timestamp=now_iso,
+            )
+            inserted = conn.execute(
+                "SELECT * FROM memory_items WHERE memory_id = ?",
+                (memory_id,),
+            ).fetchone()
+            return MemorySaveOutcome(
+                action="created",
+                memory=self._row_to_item(inserted),
+                reason_code="created",
+                reason_detail="Memori baru disimpan secara lokal.",
+            )
+
+    def _expire_stale_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        now_dt: datetime,
+        now_iso: str,
+    ) -> int:
+        rows = conn.execute(
+            """
+            SELECT memory_id, category, memory_key, memory_value, expires_at
+            FROM memory_items
+            WHERE status = 'active' AND expires_at IS NOT NULL
+            """
+        ).fetchall()
+        expired_count = 0
+        for row in rows:
+            exp_dt = parse_iso_utc(row["expires_at"])
+            if exp_dt is not None and exp_dt <= now_dt:
+                mid = str(row["memory_id"])
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET status = 'expired', updated_at = ?
+                    WHERE memory_id = ?
+                    """,
+                    (now_iso, mid),
+                )
+                self._fts_upsert(
+                    conn,
+                    mid,
+                    str(row["category"]),
+                    str(row["memory_key"]),
+                    str(row["memory_value"]),
+                    MemoryStatus.EXPIRED.value,
+                )
+                self._insert_history(
+                    conn,
+                    memory_id=mid,
+                    action="expired",
+                    old_value=str(row["memory_value"]),
+                    new_value=str(row["memory_value"]),
+                    old_status=MemoryStatus.ACTIVE.value,
+                    new_status=MemoryStatus.EXPIRED.value,
+                    source_request_id=None,
+                    reason="Masa berlaku memori sementara telah habis.",
+                    timestamp=now_iso,
+                )
+                expired_count += 1
+        return expired_count
+
+    def expire_stale_memories(self, now_utc: Optional[datetime] = None) -> int:
+        """Mark active memories whose ``expires_at`` has passed as ``expired``."""
+        now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="microseconds")
+        with self._transaction() as conn:
+            return self._expire_stale_in_tx(conn, now_dt=now_dt, now_iso=now_iso)
+
+    def get_memory(self, memory_id: str) -> Optional[MemoryItem]:
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM memory_items WHERE memory_id = ?",
+                (memory_id,),
+            ).fetchone()
+            return self._row_to_item(row) if row is not None else None
+
+    def list_memories(
+        self,
+        *,
+        category: Optional[str] = None,
+        status: Optional[str] = MemoryStatus.ACTIVE.value,
+        search_query: Optional[str] = None,
+        include_expired_sweep: bool = True,
+        now_utc: Optional[datetime] = None,
+        limit: int = 200,
+    ) -> list[MemoryItem]:
+        """List stored memories with optional category, status, and keyword filters."""
+        if include_expired_sweep:
+            self.expire_stale_memories(now_utc=now_utc)
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status != "all":
+            if status not in VALID_MEMORY_STATUSES:
+                raise MemoryStoreError(f"Unsupported status filter: {status!r}")
+            clauses.append("status = ?")
+            params.append(status)
+        else:
+            # Never show hard-deleted memories in normal UI lists
+            clauses.append("status != 'deleted'")
+
+        if category and category != "all":
+            if category not in VALID_MEMORY_CATEGORIES:
+                raise MemoryStoreError(f"Unsupported category filter: {category!r}")
+            clauses.append("category = ?")
+            params.append(category)
+
+        if search_query and search_query.strip():
+            like_pat = f"%{search_query.strip().lower()}%"
+            clauses.append(
+                "(LOWER(memory_key) LIKE ? OR LOWER(memory_value) LIKE ? OR LOWER(category) LIKE ?)"
+            )
+            params.extend([like_pat, like_pat, like_pat])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+
+        with self._transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM memory_items
+                {where_sql}
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [self._row_to_item(r) for r in rows]
+
+    def update_memory(
+        self,
+        memory_id: str,
+        *,
+        memory_value: Optional[str] = None,
+        category: Optional[str] = None,
+        importance: Optional[float] = None,
+        expires_at: Optional[str] = None,
+        clear_expiration: bool = False,
+        reason: str = "Diubah oleh pengguna.",
+    ) -> MemoryItem:
+        """Edit an existing personal memory with policy validation and audit trail."""
+        existing = self.get_memory(memory_id)
+        if existing is None or existing.status == MemoryStatus.DELETED.value:
+            raise MemoryStoreError(f"Memori tidak ditemukan: {memory_id}")
+
+        new_cat = (category or existing.category).strip().lower()
+        new_val = _WS_RE.sub(" ", (memory_value if memory_value is not None else existing.memory_value).strip())
+        new_imp = (
+            round(max(0.0, min(1.0, float(importance))), 4)
+            if importance is not None
+            else existing.importance
+        )
+        new_exp = None if clear_expiration else (expires_at if expires_at is not None else existing.expires_at)
+
+        decision = self._policy.evaluate(
+            category=new_cat,
+            memory_key=existing.memory_key,
+            memory_value=new_val,
+            confidence=1.0,
+            allow_user_manual_edit=True,
+        )
+        if not decision.allowed:
+            raise MemoryPolicyRejectedError(decision.reason_code, decision.reason_detail)
+
+        now_iso = utc_now_iso()
+        new_hash = compute_memory_content_hash(new_cat, existing.memory_key, new_val)
+
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                UPDATE memory_items
+                SET category = ?,
+                    memory_value = ?,
+                    importance = ?,
+                    expires_at = ?,
+                    updated_at = ?,
+                    privacy_class = ?,
+                    content_hash = ?
+                WHERE memory_id = ?
+                """,
+                (
+                    new_cat,
+                    new_val,
+                    new_imp,
+                    new_exp,
+                    now_iso,
+                    PrivacyClass.USER_EDITED_LOCAL.value,
+                    new_hash,
+                    memory_id,
+                ),
+            )
+            self._fts_upsert(
+                conn,
+                memory_id,
+                new_cat,
+                existing.memory_key,
+                new_val,
+                existing.status,
+            )
+            self._insert_history(
+                conn,
+                memory_id=memory_id,
+                action="user_edited",
+                old_value=existing.memory_value,
+                new_value=new_val,
+                old_status=existing.status,
+                new_status=existing.status,
+                source_request_id=None,
+                reason=reason,
+                timestamp=now_iso,
+            )
+            refreshed = conn.execute(
+                "SELECT * FROM memory_items WHERE memory_id = ?",
+                (memory_id,),
+            ).fetchone()
+            return self._row_to_item(refreshed)
+
+    def archive_memory(self, memory_id: str) -> bool:
+        """Archive a memory so it is excluded from active retrieval but kept for review."""
+        existing = self.get_memory(memory_id)
+        if existing is None or existing.status == MemoryStatus.DELETED.value:
+            return False
+        now_iso = utc_now_iso()
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                UPDATE memory_items
+                SET status = 'archived', updated_at = ?
+                WHERE memory_id = ?
+                """,
+                (now_iso, memory_id),
+            )
+            self._fts_upsert(
+                conn,
+                memory_id,
+                existing.category,
+                existing.memory_key,
+                existing.memory_value,
+                MemoryStatus.ARCHIVED.value,
+            )
+            self._insert_history(
+                conn,
+                memory_id=memory_id,
+                action="archived",
+                old_value=existing.memory_value,
+                new_value=existing.memory_value,
+                old_status=existing.status,
+                new_status=MemoryStatus.ARCHIVED.value,
+                source_request_id=None,
+                reason="Diarsipkan oleh pengguna.",
+                timestamp=now_iso,
+            )
+        return True
+
+    def restore_memory(self, memory_id: str) -> bool:
+        """Restore an archived memory back to active status."""
+        existing = self.get_memory(memory_id)
+        if existing is None or existing.status != MemoryStatus.ARCHIVED.value:
+            return False
+        now_iso = utc_now_iso()
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                UPDATE memory_items
+                SET status = 'active', updated_at = ?
+                WHERE memory_id = ?
+                """,
+                (now_iso, memory_id),
+            )
+            self._fts_upsert(
+                conn,
+                memory_id,
+                existing.category,
+                existing.memory_key,
+                existing.memory_value,
+                MemoryStatus.ACTIVE.value,
+            )
+            self._insert_history(
+                conn,
+                memory_id=memory_id,
+                action="restored",
+                old_value=existing.memory_value,
+                new_value=existing.memory_value,
+                old_status=existing.status,
+                new_status=MemoryStatus.ACTIVE.value,
+                source_request_id=None,
+                reason="Diaktifkan kembali oleh pengguna.",
+                timestamp=now_iso,
+            )
+        return True
+
+    def delete_memory(self, memory_id: str) -> bool:
+        """Delete a memory permanently so it can NEVER be retrieved again."""
+        existing = self.get_memory(memory_id)
+        if existing is None:
+            return False
+        now_iso = utc_now_iso()
+        with self._transaction() as conn:
+            self._fts_upsert(
+                conn,
+                memory_id,
+                existing.category,
+                existing.memory_key,
+                existing.memory_value,
+                MemoryStatus.DELETED.value,
+            )
+            conn.execute("DELETE FROM memory_items WHERE memory_id = ?", (memory_id,))
+            self._insert_history(
+                conn,
+                memory_id=memory_id,
+                action="deleted",
+                old_value=None,  # Scrub deleted personal value from history too
+                new_value=None,
+                old_status=existing.status,
+                new_status=MemoryStatus.DELETED.value,
+                source_request_id=None,
+                reason="Dihapus permanen oleh pengguna.",
+                timestamp=now_iso,
+            )
+        return True
+
+    def clear_all_memories(self) -> int:
+        """Permanently clear all stored personal memories and FTS index entries."""
+        with self._transaction() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM memory_items").fetchone()
+            count = int(row["cnt"]) if row is not None else 0
+            conn.execute("DELETE FROM memory_items")
+            conn.execute("DELETE FROM memory_history")
+            conn.execute("DELETE FROM memory_access_logs")
+            conn.execute("DELETE FROM conversation_summaries")
+            if self._fts5_available:
+                try:
+                    conn.execute("DELETE FROM memory_items_fts")
+                except sqlite3.Error:
+                    pass
+        logger.info("Cleared %d personal memory items at user request.", count)
+        return count
+
+    def get_memory_history(self, memory_id: str, limit: int = 30) -> list[MemoryHistoryEntry]:
+        with self._transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM memory_history
+                WHERE memory_id = ?
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (memory_id, max(1, int(limit))),
+            ).fetchall()
+            return [
+                MemoryHistoryEntry(
+                    history_id=str(r["history_id"]),
+                    memory_id=str(r["memory_id"]),
+                    action=str(r["action"]),
+                    old_value=r["old_value"],
+                    new_value=r["new_value"],
+                    old_status=r["old_status"],
+                    new_status=r["new_status"],
+                    source_request_id=r["source_request_id"],
+                    reason=str(r["reason"]),
+                    timestamp=str(r["timestamp"]),
+                )
+                for r in rows
+            ]
+
+    # ------------------------------------------------------------------
+    # Access logging, extraction audit logging, summaries, local export
+    # ------------------------------------------------------------------
+
+    def record_memory_access(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        request_id: Optional[str] = None,
+        access_type: str = "retrieval",
+        scores: Optional[dict[str, float]] = None,
+    ) -> None:
+        if not memory_ids:
+            return
+        now_iso = utc_now_iso()
+        score_map = scores or {}
+        with self._transaction() as conn:
+            for mid in memory_ids:
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET last_accessed_at = ?
+                    WHERE memory_id = ?
+                    """,
+                    (now_iso, mid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO memory_access_logs (
+                        access_id, memory_id, request_id, access_type, relevance_score, timestamp
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        mid,
+                        request_id,
+                        access_type,
+                        score_map.get(mid),
+                        now_iso,
+                    ),
+                )
+
+    def log_extraction_event(
+        self,
+        *,
+        source_request_id: Optional[str],
+        extraction_method: str,
+        status: str,
+        candidates_found: int = 0,
+        saved_count: int = 0,
+        updated_count: int = 0,
+        duplicate_count: int = 0,
+        rejected_policy_count: int = 0,
+        rejected_low_confidence_count: int = 0,
+        latency_ms: float = 0.0,
+        error_type: Optional[str] = None,
+    ) -> str:
+        """Record metadata-only extraction audit (never logs raw text or rejected secrets)."""
+        event_id = str(uuid.uuid4())
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_extraction_events (
+                    event_id, source_request_id, timestamp, extraction_method,
+                    status, candidates_found, saved_count, updated_count,
+                    duplicate_count, rejected_policy_count,
+                    rejected_low_confidence_count, latency_ms, error_type
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    source_request_id,
+                    utc_now_iso(),
+                    extraction_method,
+                    status,
+                    int(candidates_found),
+                    int(saved_count),
+                    int(updated_count),
+                    int(duplicate_count),
+                    int(rejected_policy_count),
+                    int(rejected_low_confidence_count),
+                    round(float(latency_ms), 2),
+                    error_type,
+                ),
+            )
+        return event_id
+
+    def list_extraction_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM memory_extraction_events
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def save_conversation_summary(
+        self,
+        *,
+        session_id: str,
+        summary_text: str,
+        topics: Sequence[str] = (),
+        turn_count: int = 0,
+    ) -> ConversationSummary:
+        cleaned = _WS_RE.sub(" ", (summary_text or "").strip())
+        violation = self._policy.contains_sensitive_or_prohibited_content(cleaned)
+        if violation is not None:
+            raise MemoryPolicyRejectedError(violation[0], violation[1])
+
+        summary_id = str(uuid.uuid4())
+        now_iso = utc_now_iso()
+        clean_topics = tuple(t.strip() for t in topics if t and t.strip())
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO conversation_summaries (
+                    summary_id, session_id, summary_text, topics_json,
+                    turn_count, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    summary_id,
+                    session_id,
+                    cleaned,
+                    json.dumps(list(clean_topics), ensure_ascii=False),
+                    max(0, int(turn_count)),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+        return ConversationSummary(
+            summary_id=summary_id,
+            session_id=session_id,
+            summary_text=cleaned,
+            topics=clean_topics,
+            turn_count=max(0, int(turn_count)),
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+
+    def list_conversation_summaries(self, limit: int = 10) -> list[ConversationSummary]:
+        with self._transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM conversation_summaries
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            result: list[ConversationSummary] = []
+            for r in rows:
+                try:
+                    raw_topics = json.loads(str(r["topics_json"]))
+                    topics = tuple(str(x) for x in raw_topics) if isinstance(raw_topics, list) else ()
+                except json.JSONDecodeError:
+                    topics = ()
+                result.append(
+                    ConversationSummary(
+                        summary_id=str(r["summary_id"]),
+                        session_id=str(r["session_id"]),
+                        summary_text=str(r["summary_text"]),
+                        topics=topics,
+                        turn_count=int(r["turn_count"]),
+                        created_at=str(r["created_at"]),
+                        updated_at=str(r["updated_at"]),
+                    )
+                )
+            return result
+
+    def export_memories_local(
+        self,
+        output_path: Path | str,
+        *,
+        include_archived: bool = True,
+    ) -> Path:
+        """Export user's local personal memories to a local JSON file (zero network)."""
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        items = self.list_memories(
+            status="all" if include_archived else MemoryStatus.ACTIVE.value,
+            limit=1000,
+        )
+        payload = {
+            "exported_at": utc_now_iso(),
+            "privacy_notice": (
+                "Data memori pribadi lokal CASSANDRA. Jangan unggah ke layanan "
+                "eksternal tanpa peninjauan pribadi."
+            ),
+            "settings": {
+                "auto_memory_enabled": self.is_auto_memory_enabled(),
+                "temp_memory_expiry_days": self.get_temp_expiry_days(),
+                "adaptive_greeting_enabled": self.is_adaptive_greeting_enabled(),
+                "greeting_cooldown_minutes": self.get_greeting_cooldown_minutes(),
+            },
+            "count": len(items),
+            "memories": [asdict(item) for item in items],
+        }
+        target.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return target

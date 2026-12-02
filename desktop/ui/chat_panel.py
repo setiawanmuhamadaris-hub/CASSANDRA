@@ -86,6 +86,7 @@ class ChatPanel(QWidget):
     save_learning_example_requested = Signal(str, str, str)
     review_feedback_requested = Signal()
     monitoring_requested = Signal()
+    memory_requested = Signal()
 
     def __init__(
         self,
@@ -102,6 +103,7 @@ class ChatPanel(QWidget):
         self._is_loading: bool = False
         self._model_loaded: bool = False
         self._error_message: Optional[str] = None
+        self._memory_notice_text: str = ""
         self._idle_status_text: str = DEFAULT_IDLE_STATUS_ID
         self._status_text: str = DEFAULT_IDLE_STATUS_ID
         self._message_count: int = 0
@@ -244,16 +246,34 @@ class ChatPanel(QWidget):
         welcome_tagline.setWordWrap(True)
         welcome_layout.addWidget(welcome_tagline)
 
-        welcome_body = QLabel(self._welcome_message, welcome_card)
-        welcome_body.setObjectName("welcomeBody")
-        welcome_body.setWordWrap(True)
-        welcome_layout.addWidget(welcome_body)
+        self._welcome_body = QLabel(self._welcome_message, welcome_card)
+        self._welcome_body.setObjectName("welcomeBody")
+        self._welcome_body.setWordWrap(True)
+        welcome_layout.addWidget(self._welcome_body)
 
         self._messages_layout.addWidget(welcome_card)
         self._messages_layout.addStretch(1)
 
         self._scroll_area.setWidget(self._messages_container)
         root_layout.addWidget(self._scroll_area, 1)
+
+        # Discreet memory-saved notice (hidden until automatic memory stores an item)
+        self._memory_notice_frame = QFrame(self)
+        self._memory_notice_frame.setObjectName("memoryNoticeBar")
+        self._memory_notice_frame.setVisible(False)
+        mem_notice_layout = QHBoxLayout(self._memory_notice_frame)
+        mem_notice_layout.setContentsMargins(9, 4, 9, 4)
+        mem_notice_layout.setSpacing(6)
+        self._memory_notice_label = QLabel("", self._memory_notice_frame)
+        self._memory_notice_label.setObjectName("memoryNoticeLabel")
+        self._memory_notice_label.setWordWrap(True)
+        mem_notice_layout.addWidget(self._memory_notice_label, 1)
+        mem_manage_btn = QPushButton("Kelola", self._memory_notice_frame)
+        mem_manage_btn.setObjectName("footerActionButton")
+        mem_manage_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mem_manage_btn.clicked.connect(self.memory_requested.emit)
+        mem_notice_layout.addWidget(mem_manage_btn)
+        root_layout.addWidget(self._memory_notice_frame)
 
         # Active local chat composer (Enter = send, Shift+Enter = newline)
         composer_frame = QFrame(self)
@@ -291,6 +311,15 @@ class ChatPanel(QWidget):
         )
         self._footer_meta.setObjectName("footerMeta")
         footer_row.addWidget(self._footer_meta, 1)
+
+        self._memory_button = QPushButton("Memori", self)
+        self._memory_button.setObjectName("footerActionButton")
+        self._memory_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._memory_button.setToolTip(
+            "Kelola memori pribadi lokal, jeda/lanjutkan penyimpanan otomatis, dan ekspor"
+        )
+        self._memory_button.clicked.connect(self.memory_requested.emit)
+        footer_row.addWidget(self._memory_button)
 
         self._monitoring_button = QPushButton("Monitoring", self)
         self._monitoring_button.setObjectName("footerActionButton")
@@ -503,6 +532,15 @@ class ChatPanel(QWidget):
                 color: #34D399;
                 font-size: 10px;
                 font-weight: 500;
+            }
+            QFrame#memoryNoticeBar {
+                background-color: rgba(15, 23, 42, 0.78);
+                border: 1px solid rgba(52, 211, 153, 0.30);
+                border-radius: 8px;
+            }
+            QLabel#memoryNoticeLabel {
+                color: #A7F3D0;
+                font-size: 10.5px;
             }
             """
         )
@@ -830,3 +868,35 @@ class ChatPanel(QWidget):
     def set_input_text(self, text: str) -> None:
         """Set text in the composer input (helper for UI tests and shortcuts)."""
         self._input_field.setPlainText(text)
+
+    @property
+    def welcome_text(self) -> str:
+        """Return currently displayed session opening / adaptive greeting text."""
+        return self._welcome_body.text()
+
+    def set_adaptive_greeting(self, message: str) -> None:
+        """Update the opening greeting card cleanly at session start."""
+        cleaned = (message or "").strip()
+        if cleaned:
+            self._welcome_message = cleaned
+            self._welcome_body.setText(cleaned)
+
+    @property
+    def memory_notice_text(self) -> str:
+        """Return discreet memory-saved indicator text if active."""
+        return self._memory_notice_text
+
+    def show_memory_saved_notice(
+        self, saved_count: int, categories: tuple[str, ...] = ()
+    ) -> None:
+        """Display a discreet, non-intrusive notice when personal memory is saved."""
+        if saved_count <= 0:
+            self._memory_notice_text = ""
+            self._memory_notice_label.setText("")
+            self._memory_notice_frame.setVisible(False)
+            return
+        cat_str = f" ({', '.join(categories[:2])})" if categories else ""
+        text = f"Memori pribadi lokal disimpan ({saved_count} item{cat_str})."
+        self._memory_notice_text = text
+        self._memory_notice_label.setText(text)
+        self._memory_notice_frame.setVisible(True)

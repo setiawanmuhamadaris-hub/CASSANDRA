@@ -77,6 +77,26 @@
     "store_raw_debug_content": false,
     "monitoring_export_dir": "data/monitoring"
   },
+  "memory": {
+    "auto_memory_enabled": true,
+    "min_confidence": 0.65,
+    "top_k_retrieval": 4,
+    "max_context_tokens": 220,
+    "temp_memory_expiry_days": 7,
+    "max_extraction_queue": 4,
+    "min_free_ram_for_extraction_mb": 256,
+    "memory_export_dir": "data/memory"
+  },
+  "adaptive_greeting": {
+    "enabled": true,
+    "cooldown_minutes": 180
+  },
+  "hybrid_rag": {
+    "external_search_enabled": false,
+    "provider": "none",
+    "max_results": 3,
+    "max_external_context_tokens": 320
+  },
   "inference": {
     "max_prompt_tokens": 2048,
     "max_history_messages": 16,

@@ -15,6 +15,7 @@ import logging
 import queue
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -34,6 +35,15 @@ from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 from continual_learning.dataset_builder import DatasetBuilder
 from continual_learning.experience_store import ExperienceStore, ExperienceStoreError
 from continual_learning.feedback_collector import FeedbackCollector
+from continual_learning.memory.memory_extractor import (
+    ExtractionBatchResult,
+    MemoryExtractor,
+)
+from continual_learning.memory.memory_manager import MemoryManager
+from continual_learning.memory.memory_policy import MemoryPolicy
+from continual_learning.memory.memory_ranker import MemoryRanker
+from continual_learning.memory.memory_retriever import MemoryRetriever
+from core.adaptive_greeting import AdaptiveGreetingEngine
 from core.inference import (
     InferenceCancelledError,
     InferenceEngine,
@@ -48,6 +58,7 @@ from core.model_loader import (
     ModelOOMError,
     SwitchResult,
     get_shared_model_loader,
+    measure_memory_snapshot,
     reset_shared_model_loader,
 )
 from core.model_monitor import ModelMonitor
@@ -55,6 +66,7 @@ from core.model_registry import ModelRegistry, ModelVersion
 from desktop.ui.chat_panel import ChatPanel
 from desktop.ui.feedback_dialog import CorrectionDialog, ExperienceReviewDialog
 from desktop.ui.floating_widget import FloatingWidget, WindowMode
+from desktop.ui.memory_dialog import MemoryManagementDialog
 from desktop.ui.monitoring_dialog import ModelMonitoringDialog
 
 logger = logging.getLogger("cassandra.desktop")
@@ -99,6 +111,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "privacy_mode": True,
         "store_raw_debug_content": False,
         "monitoring_export_dir": "data/monitoring",
+    },
+    "memory": {
+        "auto_memory_enabled": True,
+        "min_confidence": 0.65,
+        "top_k_retrieval": 4,
+        "max_context_tokens": 220,
+        "temp_memory_expiry_days": 7,
+        "max_extraction_queue": 4,
+        "min_free_ram_for_extraction_mb": 256,
+        "memory_export_dir": "data/memory",
+    },
+    "adaptive_greeting": {
+        "enabled": True,
+        "cooldown_minutes": 180,
+    },
+    "hybrid_rag": {
+        "external_search_enabled": False,
+        "provider": "none",
+        "max_results": 3,
+        "max_external_context_tokens": 320,
     },
     "inference": {
         "max_prompt_tokens": 2048,
@@ -188,6 +220,13 @@ class _PythonWorkerThread:
                 elif kind == "switch":
                     _, target_version, fallback_version = task
                     self._worker.run_switch_model(target_version, fallback_version)
+                elif kind == "extract_memory":
+                    _, user_message, assistant_response, request_id = task
+                    self._worker.run_memory_extraction(
+                        user_message=user_message,
+                        assistant_response=assistant_response,
+                        request_id=request_id,
+                    )
             except Exception:
                 logger.exception("Unhandled error in background worker loop.")
             finally:
@@ -208,16 +247,23 @@ class InferenceWorker(QObject):
     preload_finished = Signal(bool, str)
     unload_finished = Signal()
     switch_finished = Signal(object)
+    memory_extracted = Signal(object)
 
     def __init__(
         self,
         engine: InferenceEngine,
         cancel_event: threading.Event,
+        memory_extractor: Optional[MemoryExtractor] = None,
+        min_free_ram_for_extraction_mb: float = 256.0,
+        on_extraction_done: Optional[Any] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._engine = engine
         self._cancel_event = cancel_event
+        self._memory_extractor = memory_extractor
+        self._min_free_ram_for_extraction_mb = max(0.0, float(min_free_ram_for_extraction_mb))
+        self._on_extraction_done = on_extraction_done
 
     def run_generation(
         self, user_message: str, history: list[dict[str, str]]
@@ -327,6 +373,58 @@ class InferenceWorker(QObject):
             )
         self.switch_finished.emit(result)
 
+    def run_memory_extraction(
+        self,
+        *,
+        user_message: str,
+        assistant_response: str,
+        request_id: str,
+    ) -> None:
+        """Process low-priority local memory extraction safely after chat inference.
+
+        Never raises errors into the chat UI and gracefully defers when system RAM
+        is below the configured extraction headroom.
+        """
+        try:
+            if self._cancel_event.is_set() or self._memory_extractor is None:
+                return
+            if self._min_free_ram_for_extraction_mb > 0.0:
+                snap = measure_memory_snapshot(allow_import=False)
+                if (
+                    snap.ram_available_mb is not None
+                    and snap.ram_available_mb < self._min_free_ram_for_extraction_mb
+                ):
+                    logger.info(
+                        "Skipping low-priority memory extraction (free RAM %.1f MiB < %.1f MiB).",
+                        snap.ram_available_mb,
+                        self._min_free_ram_for_extraction_mb,
+                    )
+                    try:
+                        self._memory_extractor._manager.log_extraction_event(
+                            source_request_id=request_id or None,
+                            extraction_method="rule_structured",
+                            status="skipped_low_resource",
+                        )
+                    except Exception:
+                        pass
+                    return
+            batch = self._memory_extractor.process_turn(
+                user_message=user_message,
+                assistant_response=assistant_response,
+                source_request_id=request_id or None,
+            )
+            if not self._cancel_event.is_set():
+                self.memory_extracted.emit(batch)
+        except Exception as exc:
+            logger.warning(
+                "Background memory extraction isolated safely (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            if callable(self._on_extraction_done):
+                self._on_extraction_done()
+
     def _emit_status(self, message: str) -> None:
         if not self._cancel_event.is_set():
             self.status_updated.emit(message)
@@ -338,6 +436,7 @@ class ChatSessionController(QObject):
     turn_completed = Signal(object)
     turn_failed = Signal(str)
     model_switched = Signal(object)
+    memory_updated = Signal(object)
 
     def __init__(
         self,
@@ -345,6 +444,7 @@ class ChatSessionController(QObject):
         engine: InferenceEngine,
         registry: Optional[ModelRegistry] = None,
         config: Optional[dict[str, Any]] = None,
+        memory_extractor: Optional[MemoryExtractor] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
@@ -352,15 +452,28 @@ class ChatSessionController(QObject):
         self._engine = engine
         self._registry = registry
         self._config = config or {}
+        self._memory_extractor = memory_extractor
         self._cancel_event = threading.Event()
         self._shutting_down = False
         self._busy = False
         self._pending_switch_target: Optional[str] = None
+        self._last_submitted_user_message: str = ""
         self._task_queue: queue.Queue[Any] = queue.Queue()
+
+        mem_cfg = self._config.get("memory", {})
+        self._max_extraction_queue = max(1, int(mem_cfg.get("max_extraction_queue", 4)))
+        self._extraction_lock = threading.Lock()
+        self._pending_extractions: int = 0
+        self._dropped_extractions: int = 0
 
         self._worker = InferenceWorker(
             engine=self._engine,
             cancel_event=self._cancel_event,
+            memory_extractor=self._memory_extractor,
+            min_free_ram_for_extraction_mb=float(
+                mem_cfg.get("min_free_ram_for_extraction_mb", 256.0)
+            ),
+            on_extraction_done=self._mark_extraction_finished,
             parent=self,
         )
         self._thread = _PythonWorkerThread(
@@ -391,6 +504,9 @@ class ChatSessionController(QObject):
         self._worker.switch_finished.connect(
             self._on_switch_finished, Qt.ConnectionType.QueuedConnection
         )
+        self._worker.memory_extracted.connect(
+            self._on_memory_extracted, Qt.ConnectionType.QueuedConnection
+        )
 
         # Bind UI submissions
         self._chat_panel.message_submitted.connect(self._on_message_submitted)
@@ -404,6 +520,53 @@ class ChatSessionController(QObject):
     def worker_thread(self) -> _PythonWorkerThread:
         return self._thread
 
+    @property
+    def pending_extraction_count(self) -> int:
+        with self._extraction_lock:
+            return self._pending_extractions
+
+    @property
+    def dropped_extraction_count(self) -> int:
+        with self._extraction_lock:
+            return self._dropped_extractions
+
+    def _mark_extraction_finished(self) -> None:
+        with self._extraction_lock:
+            self._pending_extractions = max(0, self._pending_extractions - 1)
+
+    def enqueue_memory_extraction(
+        self,
+        *,
+        user_message: str,
+        assistant_response: str,
+        request_id: str,
+    ) -> bool:
+        """Queue a bounded low-priority memory extraction job on the same sequential worker."""
+        if self._shutting_down or self._memory_extractor is None:
+            return False
+        with self._extraction_lock:
+            if self._pending_extractions >= self._max_extraction_queue:
+                self._dropped_extractions += 1
+                logger.info(
+                    "Extraction queue full (%d/%d); gracefully dropping low-priority extraction.",
+                    self._pending_extractions,
+                    self._max_extraction_queue,
+                )
+                try:
+                    self._memory_extractor._manager.log_extraction_event(
+                        source_request_id=request_id or None,
+                        extraction_method="rule_structured",
+                        status="skipped_queue_full",
+                    )
+                except Exception:
+                    pass
+                return False
+            self._pending_extractions += 1
+        self._task_queue.put(
+            ("extract_memory", user_message, assistant_response, request_id)
+        )
+        return True
+
     @Slot(str, list)
     def _on_message_submitted(
         self, user_message: str, history: list[dict[str, str]]
@@ -411,6 +574,7 @@ class ChatSessionController(QObject):
         if self._shutting_down or self._busy:
             return
         self._busy = True
+        self._last_submitted_user_message = user_message
         self._cancel_event.clear()
         history_copy = [dict(item) for item in history]
         self._task_queue.put(("generate", user_message, history_copy))
@@ -488,8 +652,32 @@ class ChatSessionController(QObject):
             )
             self._chat_panel.set_loading(False)
             self.turn_completed.emit(result)
+
+            # Queue bounded post-turn local memory extraction only for normal completed turns
+            if (
+                self._memory_extractor is not None
+                and result.used_model
+                and self._last_submitted_user_message
+            ):
+                self.enqueue_memory_extraction(
+                    user_message=self._last_submitted_user_message,
+                    assistant_response=result.response_text,
+                    request_id=result.request_id,
+                )
         else:
             self._chat_panel.set_loading(False)
+
+    @Slot(object)
+    def _on_memory_extracted(self, batch: object) -> None:
+        if self._shutting_down:
+            return
+        if isinstance(batch, ExtractionBatchResult):
+            if batch.total_persisted > 0:
+                self._chat_panel.show_memory_saved_notice(
+                    batch.total_persisted,
+                    batch.persisted_categories,
+                )
+            self.memory_updated.emit(batch)
 
     @Slot(str)
     def _on_generation_failed(self, error_text: str) -> None:
@@ -733,6 +921,9 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
         "model": dict(DEFAULT_CONFIG["model"]),
         "model_registry": dict(DEFAULT_CONFIG["model_registry"]),
         "monitoring": dict(DEFAULT_CONFIG["monitoring"]),
+        "memory": dict(DEFAULT_CONFIG["memory"]),
+        "adaptive_greeting": dict(DEFAULT_CONFIG["adaptive_greeting"]),
+        "hybrid_rag": dict(DEFAULT_CONFIG["hybrid_rag"]),
         "inference": dict(DEFAULT_CONFIG["inference"]),
         "paths": dict(DEFAULT_CONFIG["paths"]),
     }
@@ -748,6 +939,9 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
                 "model",
                 "model_registry",
                 "monitoring",
+                "memory",
+                "adaptive_greeting",
+                "hybrid_rag",
                 "inference",
                 "paths",
             )
@@ -797,6 +991,7 @@ def create_tray_icon(
     controller: Optional[ChatSessionController] = None,
     feedback_controller: Optional[FeedbackUIController] = None,
     open_monitoring_cb: Optional[Any] = None,
+    open_memory_cb: Optional[Any] = None,
 ) -> Optional[QSystemTrayIcon]:
     """Create and wire Windows system tray controls if tray is available."""
     if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -837,6 +1032,11 @@ def create_tray_icon(
         review_action = QAction("Tinjau & Ekspor Feedback", menu)
         review_action.triggered.connect(feedback_controller.open_review_dialog)
         menu.addAction(review_action)
+
+    if open_memory_cb is not None:
+        memory_action = QAction("Memori Pribadi Lokal", menu)
+        memory_action.triggered.connect(open_memory_cb)
+        menu.addAction(memory_action)
 
     if open_monitoring_cb is not None:
         monitoring_action = QAction("Model Monitoring", menu)
@@ -954,6 +1154,42 @@ def main(argv: Optional[list[str]] = None) -> int:
         registry=model_registry,
     )
 
+    # Personal Memory & Adaptive Greeting (unified SQLite data/cassandra.db)
+    mem_cfg = config.get("memory", {})
+    greet_cfg = config.get("adaptive_greeting", {})
+    memory_policy = MemoryPolicy(
+        min_confidence=float(mem_cfg.get("min_confidence", 0.65))
+    )
+    memory_manager = MemoryManager(
+        db_path=db_path,
+        policy=memory_policy,
+        default_temp_expiry_days=int(mem_cfg.get("temp_memory_expiry_days", 7)),
+        auto_memory_enabled_default=bool(mem_cfg.get("auto_memory_enabled", True)),
+        adaptive_greeting_enabled_default=bool(greet_cfg.get("enabled", True)),
+        greeting_cooldown_minutes_default=int(greet_cfg.get("cooldown_minutes", 180)),
+    )
+    memory_extractor = MemoryExtractor(
+        manager=memory_manager,
+        policy=memory_policy,
+        min_confidence=float(mem_cfg.get("min_confidence", 0.65)),
+    )
+    memory_retriever = MemoryRetriever(
+        manager=memory_manager,
+        ranker=MemoryRanker(),
+        top_k=int(mem_cfg.get("top_k_retrieval", 4)),
+        max_context_tokens=int(mem_cfg.get("max_context_tokens", 220)),
+    )
+    greeting_engine = AdaptiveGreetingEngine(
+        memory_manager=memory_manager,
+        static_fallback_message=str(
+            config.get("welcome_message", DEFAULT_CONFIG["welcome_message"])
+        ),
+    )
+    session_id = str(uuid.uuid4())
+    opening_greeting = greeting_engine.generate_greeting(session_id=session_id)
+    if opening_greeting.should_display and opening_greeting.message:
+        widget.chat_panel.set_adaptive_greeting(opening_greeting.message)
+
     # Lazy local inference controller bound to active registered model (no eager GPU load)
     model_loader = get_shared_model_loader(config)
     active_model = model_registry.get_active_model()
@@ -969,12 +1205,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         model_loader=model_loader,
         config=config,
         monitor=model_monitor,
+        memory_retriever=memory_retriever,
     )
     controller = ChatSessionController(
         chat_panel=widget.chat_panel,
         engine=engine,
         registry=model_registry,
         config=config,
+        memory_extractor=memory_extractor,
         parent=widget,
     )
 
@@ -1019,6 +1257,30 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     widget.chat_panel.monitoring_requested.connect(_open_monitoring_dialog)
 
+    memory_export_dir = PROJECT_ROOT / str(
+        mem_cfg.get("memory_export_dir", "data/memory")
+    )
+    active_memory_dlg: list[Optional[MemoryManagementDialog]] = [None]
+
+    def _open_memory_dialog() -> None:
+        if active_memory_dlg[0] is not None and active_memory_dlg[0].isVisible():
+            active_memory_dlg[0].refresh_memories()
+            active_memory_dlg[0].raise_()
+            active_memory_dlg[0].activateWindow()
+            return
+        dlg = MemoryManagementDialog(
+            memory_manager=memory_manager,
+            export_dir=memory_export_dir,
+            parent=widget,
+        )
+        active_memory_dlg[0] = dlg
+        try:
+            dlg.exec()
+        finally:
+            active_memory_dlg[0] = None
+
+    widget.chat_panel.memory_requested.connect(_open_memory_dialog)
+
     tray: Optional[QSystemTrayIcon] = None
     if not args.no_tray:
         tray = create_tray_icon(
@@ -1028,6 +1290,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             controller=controller,
             feedback_controller=feedback_controller,
             open_monitoring_cb=_open_monitoring_dialog,
+            open_memory_cb=_open_memory_dialog,
         )
 
     smoke_exit_code = [0]
