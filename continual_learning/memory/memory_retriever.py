@@ -101,12 +101,12 @@ _KEY_LABELS_ID: dict[str, str] = {
 
 
 def format_memory_fact_line(item: MemoryItem) -> str:
-    """Format a memory item with an explicit user-owned label so small LLMs never confuse roles."""
+    """Format a memory item with explicit user-owned label and canonical memory_key."""
     label = _KEY_LABELS_ID.get(
         item.memory_key,
         _CATEGORY_LABELS_ID.get(item.category, item.category),
     )
-    return f"- {label}: {item.memory_value}"
+    return f"- {label} ({item.memory_key}): {item.memory_value}"
 
 
 class MemoryRetrievalBackend(Protocol):

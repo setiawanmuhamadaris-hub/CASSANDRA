@@ -549,8 +549,8 @@ class InferenceEngine:
                     new_tokens,
                     skip_special_tokens=True,
                 )
-                cleaned_reply = PromptManager.strip_residual_think_tags(
-                    str(raw_text)
+                cleaned_reply = PromptManager.strip_markdown_markers(
+                    PromptManager.strip_residual_think_tags(str(raw_text))
                 )
 
                 # Guard against small-LLM in-context verbatim echoing of the prior assistant turn
@@ -596,8 +596,10 @@ class InferenceEngine:
                     gen_elapsed_ms += (time.perf_counter() - retry_start) * 1000.0
                     retry_new = retry_out[0][retry_prompt_tok:]
                     retry_gen_tokens = int(len(retry_new))
-                    retry_text = PromptManager.strip_residual_think_tags(
-                        str(tokenizer.decode(retry_new, skip_special_tokens=True))
+                    retry_text = PromptManager.strip_markdown_markers(
+                        PromptManager.strip_residual_think_tags(
+                            str(tokenizer.decode(retry_new, skip_special_tokens=True))
+                        )
                     )
                     del retry_new
                     del retry_out

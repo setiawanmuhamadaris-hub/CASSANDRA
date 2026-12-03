@@ -1,17 +1,19 @@
-"""Deterministic Personal Fact Resolver for CASSANDRA (M4.2.1).
+"""Deterministic Personal Fact & Identity Resolver for CASSANDRA (M4.2.1).
 
-Answers direct factual questions about the user's own stored local memories
-deterministically from verified, active, non-expired SQLite records without
-relying on a 0.6B model to guess or risking identity hallucination.
+Answers direct factual questions about the user's stored local memories,
+assistant identity questions ("siapa namamu?"), combined identity questions
+("namaku siapa dan siapa namamu?"), and identity corrections ("nama saya bukan
+namamu") deterministically from verified, active, non-expired SQLite records.
 
 Guarantees:
 - Reads ONLY active, non-expired memories from ``MemoryManager``.
 - Re-validates values through ``MemoryPolicy`` (never bypasses privacy gates).
+- Maintains a strict boundary: ``assistant.identity = CASSANDRA`` vs
+  ``user.identity = verified profile.name``.
 - Never fabricates missing facts; responds honestly when a fact is unknown.
 - Never guesses when conflicting active records exist; asks user to clarify.
-- Concise, natural Indonesian responses with no unrelated emotional boilerplate.
-- Leaves complex personal questions and ordinary conversation untouched for
-  standard retrieval-augmented LLM inference.
+- Leaves complex personal advice/reflective questions and ordinary conversation
+  untouched for standard retrieval-augmented LLM inference.
 """
 
 from __future__ import annotations
@@ -36,10 +38,15 @@ from continual_learning.memory.memory_policy import (
 
 logger = logging.getLogger(__name__)
 
+ASSISTANT_NAME = "CASSANDRA"
+
 
 class PersonalFactIntent(str, Enum):
-    """Structured intents mapped directly to local SQLite memory keys/categories."""
+    """Structured intents mapped directly to canonical local SQLite memory keys."""
 
+    IDENTITY_CORRECTION = "identity_correction"
+    COMBINED_IDENTITY_LOOKUP = "combined_identity_lookup"
+    ASSISTANT_IDENTITY_LOOKUP = "assistant_identity_lookup"
     PERSONAL_NAME_LOOKUP = "personal_name_lookup"
     PERSONAL_IDENTITY_SUMMARY = "personal_identity_summary"
     EDUCATION_INSTITUTION_LOOKUP = "education_institution_lookup"
@@ -51,6 +58,9 @@ class PersonalFactIntent(str, Enum):
 
 
 INTENT_TO_MEMORY_KEYS: dict[PersonalFactIntent, tuple[str, ...]] = {
+    PersonalFactIntent.IDENTITY_CORRECTION: ("profile.name",),
+    PersonalFactIntent.COMBINED_IDENTITY_LOOKUP: ("profile.name",),
+    PersonalFactIntent.ASSISTANT_IDENTITY_LOOKUP: (),
     PersonalFactIntent.PERSONAL_NAME_LOOKUP: ("profile.name",),
     PersonalFactIntent.PERSONAL_IDENTITY_SUMMARY: (
         "profile.name",
@@ -88,19 +98,64 @@ class PersonalFactResolution:
     status: str = "not_matched"  # 'not_matched', 'resolved', 'unknown', 'ambiguous_conflict'
 
 
-# --- Deterministic direct personal question patterns (Indonesian + English) ---
-# Deliberately scoped to direct fact recall so complex advice/reflective questions
-# ("menurutmu langkah kecil apa untuk proyekku?") continue to normal LLM + RAG.
+# --- Identity correction & combined/assistant identity patterns ---
+
+_IDENTITY_CORRECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:nama(?:ku|\s+(?:saya|aku)))\s+(?:bukan(?:lah)?\s+(?:nama(?:mu|\s+kamu)|cassandra)"
+        r"|(?:ber)?beda\s+dengan\s+nama(?:mu|\s+kamu))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:itu\s+nama(?:mu|\s+kamu)\s*,?\s*bukan\s+nama(?:ku|\s+(?:saya|aku))"
+        r"|bukan\s+cassandra\s*,?\s*(?:itu\s+)?nama(?:mu|\s+kamu)"
+        r"|my\s+name\s+is\s+not\s+(?:your\s+name|cassandra)"
+        r"|my\s+name\s+is\s+different\s+from\s+yours)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_COMBINED_IDENTITY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:(?:siapa\s+)?nama(?:ku|\s+(?:saya|aku))(?:\s+siapa)?)\b.*\b(?:(?:siapa\s+)?nama(?:mu|\s+kamu)(?:\s+siapa)?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:(?:siapa\s+)?nama(?:mu|\s+kamu)(?:\s+siapa)?)\b.*\b(?:(?:siapa\s+)?nama(?:ku|\s+(?:saya|aku))(?:\s+siapa)?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:what(?:'s|\s+is)\s+my\s+name)\b.*\b(?:what(?:'s|\s+is)\s+your\s+name)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_ASSISTANT_IDENTITY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:(?:tolong|coba|boleh)\s+)?(?:sebut(?:in|kan)?\s+)?"
+        r"(?:siapa\s+nama(?:mu|\s+kamu)|nama(?:mu|\s+kamu)\s+siapa"
+        r"|siapa\s+kamu|kamu\s+siapa"
+        r"|what(?:'s|\s+is)\s+your\s+name|who\s+are\s+you)\s*[?!.]*\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+# --- Direct user personal fact patterns (allow natural conversational preambles) ---
 
 _NAME_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "sebutin namaku", "coba sebutin namaku", "Test pengetahuanmu dulu nih, coba sebutin namaku."
     re.compile(
-        r"^\s*(?:tolong\s+|coba\s+|bisa\s+)?"
-        r"(?:sebut(?:in|kan)?\s+)?(?:siapa\s+(?:nama(?:ku|\s+(?:saya|aku))|namaku)"
+        r"\b(?:sebut(?:in|kan)?|katakan|bilang)\s+(?:siapa\s+)?nama(?:ku|\s+(?:saya|aku))\b",
+        re.IGNORECASE,
+    ),
+    # "siapa namaku?", "siapa nama saya?", "nama saya siapa?", "kamu ingat namaku?"
+    re.compile(
+        r"\b(?:siapa\s+nama(?:ku|\s+(?:saya|aku))"
         r"|nama(?:ku|\s+(?:saya|aku))\s+siapa"
-        r"|(?:kamu\s+)?(?:masih\s+)?ingat\s+nama(?:ku|\s+(?:saya|aku))"
+        r"|(?:kamu\s+)?(?:masih\s+)?(?:ingat|tahu|tau)\s+(?:siapa\s+)?nama(?:ku|\s+(?:saya|aku))"
         r"|what(?:'s|\s+is)\s+my\s+name"
         r"|do\s+you\s+(?:know|remember)\s+my\s+name"
-        r"|tell\s+me\s+my\s+name)\s*[?!.]*\s*$",
+        r"|tell\s+me\s+my\s+name|say\s+my\s+name)\b",
         re.IGNORECASE,
     ),
 )
@@ -117,25 +172,24 @@ _IDENTITY_SUMMARY_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _INSTITUTION_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"^\s*(?:tolong\s+|coba\s+)?(?:sebut(?:in|kan)?\s+)?"
-        r"(?:(?:aku|saya)\s+(?:kuliah|studi|belajar)\s+di\s*mana"
+        r"\b(?:(?:aku|saya)\s+(?:kuliah|studi|belajar)\s+di\s*mana"
         r"|di\s*mana\s+(?:aku|saya)\s+kuliah"
-        r"|(?:nama\s+)?(?:kampus|universitas|univ|institusi)(?:ku|\s+(?:saya|aku))\s+(?:apa|di\s*mana)"
+        r"|(?:sebut(?:in|kan)?\s+)?(?:nama\s+)?(?:kampus|universitas|univ|institusi)(?:ku|\s+(?:saya|aku))(?:\s+(?:apa|di\s*mana))?"
         r"|(?:apa|di\s*mana)\s+(?:nama\s+)?(?:kampus|universitas|univ)(?:ku|\s+(?:saya|aku))"
         r"|where\s+do\s+i\s+study"
-        r"|what\s+(?:university|college|school)\s+do\s+i\s+(?:attend|go\s+to))\s*[?!.]*\s*$",
+        r"|what\s+(?:university|college|school)\s+do\s+i\s+(?:attend|go\s+to))\b",
         re.IGNORECASE,
     ),
 )
 
 _MAJOR_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"^\s*(?:tolong\s+|coba\s+)?(?:sebut(?:in|kan)?\s+)?"
-        r"(?:(?:aku|saya)\s+(?:kuliah\s+)?(?:jurusan|prodi)\s+apa"
-        r"|(?:jurusan|prodi)(?:\s+kuliah)?(?:ku|\s+(?:saya|aku))\s+apa"
-        r"|apa\s+(?:jurusan|prodi)(?:\s+kuliah)?(?:ku|\s+(?:saya|aku))"
+        r"\b(?:(?:aku|saya)\s+(?:kuliah\s+|mengambil\s+|ambil\s+)?(?:program\s+studi|jurusan|prodi)\s+apa"
+        r"|(?:program\s+studi|jurusan|prodi)(?:\s+kuliah)?(?:ku|\s+(?:saya|aku))\s+apa"
+        r"|apa\s+(?:program\s+studi|jurusan|prodi)(?:\s+kuliah)?(?:ku|\s+(?:saya|aku))"
+        r"|sebut(?:in|kan)?\s+(?:program\s+studi|jurusan|prodi)(?:ku|\s+(?:saya|aku))"
         r"|what(?:'s|\s+is)\s+my\s+major"
-        r"|what\s+am\s+i\s+(?:studying|majoring\s+in))\s*[?!.]*\s*$",
+        r"|what\s+am\s+i\s+(?:studying|majoring\s+in))\b",
         re.IGNORECASE,
     ),
 )
@@ -164,11 +218,11 @@ _LOCATION_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _PROJECT_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"^\s*(?:tolong\s+|coba\s+)?(?:sebut(?:in|kan)?\s+)?"
-        r"(?:proyek\s+apa\s+yang\s+(?:sedang\s+|lagi\s+)?(?:aku|saya)\s+kerjakan"
+        r"\b(?:(?:apa\s+)?proyek\s+(?:apa\s+)?yang\s+(?:sedang\s+|lagi\s+)?(?:aku|saya)\s+kerjakan"
         r"|(?:aku|saya)\s+(?:sedang|lagi)\s+(?:mengerjakan|bikin|bangun)\s+proyek\s+apa"
         r"|apa\s+proyek(?:ku|\s+(?:saya|aku))"
-        r"|what\s+projects?\s+am\s+i\s+working\s+on)\s*[?!.]*\s*$",
+        r"|sebut(?:in|kan)?\s+proyek(?:ku|\s+(?:saya|aku))"
+        r"|what\s+projects?\s+am\s+i\s+working\s+on)\b",
         re.IGNORECASE,
     ),
 )
@@ -184,8 +238,15 @@ _PREFERENCE_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+# Advice/reflective cues that indicate a complex conversational question (should go to LLM + RAG)
+_COMPLEX_ADVICE_CUE_RE = re.compile(
+    r"\b(?:menurutmu|bagaimana\s+cara|gimana\s+cara|langkah\s+kecil|saran(?:mu)?|tips|strategi"
+    r"|bantu\s+aku\s+(?:mengatur|merencanakan|memilih)|how\s+should\s+i|any\s+advice)\b",
+    re.IGNORECASE,
+)
+
 _LEGACY_EDU_SPLIT_RE = re.compile(
-    r"^\s*(?:jurusan\s+|prodi\s+)?(.+?)\s+(?:di|at)\s+([A-Za-z0-9][A-Za-z0-9\s.\-&']{1,60})\s*$",
+    r"^\s*(?:(?:program\s+studi|jurusan|prodi)\s+)?(.+?)\s+(?:di|at)\s+([A-Za-z0-9][A-Za-z0-9\s.\-&']{1,60})\s*$",
     re.IGNORECASE,
 )
 
@@ -205,7 +266,7 @@ def parse_legacy_education_value(value: str) -> tuple[Optional[str], Optional[st
 
 
 class PersonalFactResolver:
-    """Deterministically resolves direct personal identity/fact queries from SQLite."""
+    """Deterministically resolves direct personal fact, identity, and correction queries."""
 
     def __init__(
         self,
@@ -217,12 +278,20 @@ class PersonalFactResolver:
 
     @staticmethod
     def detect_intent(user_message: str) -> Optional[PersonalFactIntent]:
-        """Classify whether a user message is a direct personal fact lookup question."""
+        """Classify whether a user message is a direct personal fact/identity/correction query."""
         text = (user_message or "").strip()
-        if not text or len(text) > 160:
+        if not text or len(text) > 200:
             return None
 
+        # Complex advice/reflection questions belong to retrieval-augmented LLM generation
+        if _COMPLEX_ADVICE_CUE_RE.search(text):
+            return None
+
+        # Check highest-specificity identity intents first
         for intent, patterns in (
+            (PersonalFactIntent.IDENTITY_CORRECTION, _IDENTITY_CORRECTION_PATTERNS),
+            (PersonalFactIntent.COMBINED_IDENTITY_LOOKUP, _COMBINED_IDENTITY_PATTERNS),
+            (PersonalFactIntent.ASSISTANT_IDENTITY_LOOKUP, _ASSISTANT_IDENTITY_PATTERNS),
             (PersonalFactIntent.PERSONAL_NAME_LOOKUP, _NAME_LOOKUP_PATTERNS),
             (PersonalFactIntent.PERSONAL_IDENTITY_SUMMARY, _IDENTITY_SUMMARY_PATTERNS),
             (PersonalFactIntent.EDUCATION_INSTITUTION_LOOKUP, _INSTITUTION_LOOKUP_PATTERNS),
@@ -261,7 +330,6 @@ class PersonalFactResolver:
                 exp_dt = parse_iso_utc(item.expires_at)
                 if exp_dt is not None and exp_dt <= now_dt:
                     continue
-            # Never bypass MemoryPolicy even if DB was modified externally
             if self._policy.contains_sensitive_or_prohibited_content(
                 f"{item.memory_key}: {item.memory_value}"
             ) is not None:
@@ -305,13 +373,118 @@ class PersonalFactResolver:
         request_id: Optional[str] = None,
         now_utc: Optional[datetime] = None,
     ) -> PersonalFactResolution:
-        """Resolve a direct personal fact lookup deterministically from local SQLite."""
+        """Resolve a direct personal fact/identity/correction query deterministically."""
         intent = self.detect_intent(user_message)
         if intent is None:
             return PersonalFactResolution(matched=False)
 
         now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
         target_keys = INTENT_TO_MEMORY_KEYS[intent]
+
+        # 0A. Assistant identity lookup ("siapa namamu?")
+        if intent == PersonalFactIntent.ASSISTANT_IDENTITY_LOOKUP:
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=(),
+                resolved_values=(ASSISTANT_NAME,),
+                memory_ids=(),
+                response_text=f"Namaku {ASSISTANT_NAME}.",
+                status="resolved",
+            )
+
+        # 0B. Identity correction ("Nama saya bukan namamu." / "Namaku bukan Cassandra.")
+        if intent == PersonalFactIntent.IDENTITY_CORRECTION:
+            items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.name",
+            )
+            if not items:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    response_text=(
+                        f"Betul, maaf. Namaku {ASSISTANT_NAME}, sedangkan namamu "
+                        "belum kuketahui. Siapa namamu?"
+                    ),
+                    status="unknown",
+                )
+            conflict = self._detect_conflict(items)
+            if conflict is not None:
+                joined = " atau ".join(f'"{v}"' for v in conflict[:3])
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=tuple(conflict),
+                    memory_ids=tuple(i.memory_id for i in items),
+                    response_text=(
+                        f"Betul, aku {ASSISTANT_NAME}. Di memori lokal ada lebih dari "
+                        f"satu catatan namamu ({joined}). Nama mana yang benar?"
+                    ),
+                    status="ambiguous_conflict",
+                )
+            name = items[0].memory_value.strip()
+            mids = (items[0].memory_id,)
+            self._record_access(mids, request_id)
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=(name, ASSISTANT_NAME),
+                memory_ids=mids,
+                response_text=f"Betul, kamu {name} dan aku {ASSISTANT_NAME}. Maaf tadi tertukar.",
+                status="resolved",
+            )
+
+        # 0C. Combined user + assistant identity ("Namaku siapa dan siapa namamu?")
+        if intent == PersonalFactIntent.COMBINED_IDENTITY_LOOKUP:
+            items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.name",
+            )
+            if not items:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=(ASSISTANT_NAME,),
+                    response_text=(
+                        f"Namaku {ASSISTANT_NAME}, sedangkan namamu belum kuketahui "
+                        "di memori lokal."
+                    ),
+                    status="unknown",
+                )
+            conflict = self._detect_conflict(items)
+            if conflict is not None:
+                joined = " atau ".join(f'"{v}"' for v in conflict[:3])
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=tuple(conflict),
+                    memory_ids=tuple(i.memory_id for i in items),
+                    response_text=(
+                        f"Namaku {ASSISTANT_NAME}. Untuk namamu, ada lebih dari satu "
+                        f"catatan di memori lokal ({joined}). Mana yang benar?"
+                    ),
+                    status="ambiguous_conflict",
+                )
+            name = items[0].memory_value.strip()
+            mids = (items[0].memory_id,)
+            self._record_access(mids, request_id)
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=(name, ASSISTANT_NAME),
+                memory_ids=mids,
+                response_text=f"Namamu {name}, sedangkan namaku {ASSISTANT_NAME}.",
+                status="resolved",
+            )
 
         # 1. Name lookup
         if intent == PersonalFactIntent.PERSONAL_NAME_LOOKUP:
@@ -392,7 +565,6 @@ class PersonalFactResolver:
                     status="resolved",
                 )
 
-            # Safe fallback to legacy combined education.current record
             legacy = self._get_verified_active_items(
                 now_dt=now_dt,
                 category=MemoryCategory.EDUCATION.value,
@@ -439,8 +611,8 @@ class PersonalFactResolver:
                         resolved_values=tuple(conflict),
                         memory_ids=tuple(i.memory_id for i in items),
                         response_text=(
-                            f"Ada beberapa catatan jurusan yang berbeda di memori lokal ({joined}). "
-                            "Jurusan mana yang benar saat ini?"
+                            f"Ada beberapa catatan program studi yang berbeda di memori lokal ({joined}). "
+                            "Mana yang benar saat ini?"
                         ),
                         status="ambiguous_conflict",
                     )
@@ -453,7 +625,7 @@ class PersonalFactResolver:
                     target_keys=target_keys,
                     resolved_values=(major,),
                     memory_ids=mids,
-                    response_text=f"Jurusan kuliahmu adalah {major}.",
+                    response_text=f"Kamu mengambil program studi {major}.",
                     status="resolved",
                 )
 
@@ -473,7 +645,7 @@ class PersonalFactResolver:
                         target_keys=target_keys,
                         resolved_values=(maj,),
                         memory_ids=mids,
-                        response_text=f"Jurusan kuliahmu adalah {maj}.",
+                        response_text=f"Kamu mengambil program studi {maj}.",
                         status="resolved",
                     )
 
@@ -481,7 +653,7 @@ class PersonalFactResolver:
                 matched=True,
                 intent=intent,
                 target_keys=target_keys,
-                response_text="Aku belum menyimpan informasi jurusan kuliahmu di memori lokal.",
+                response_text="Aku belum menyimpan informasi program studi atau jurusanmu di memori lokal.",
                 status="unknown",
             )
 
@@ -661,9 +833,9 @@ class PersonalFactResolver:
                 used_ids.append(item.memory_id)
                 used_vals.append(item.memory_value.strip())
             elif major_val and inst_val:
-                parts.append(f"mahasiswa jurusan {major_val} di {inst_val}")
+                parts.append(f"mahasiswa program studi {major_val} di {inst_val}")
             elif major_val:
-                parts.append(f"jurusan {major_val}")
+                parts.append(f"program studi {major_val}")
             elif inst_val:
                 parts.append(f"kuliah di {inst_val}")
 

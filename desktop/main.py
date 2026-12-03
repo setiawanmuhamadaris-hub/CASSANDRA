@@ -407,6 +407,13 @@ class InferenceWorker(QObject):
                         )
                     except Exception:
                         pass
+                    if not self._cancel_event.is_set():
+                        self.memory_extracted.emit(
+                            ExtractionBatchResult(
+                                source_request_id=request_id or None,
+                                status="skipped_low_resource",
+                            )
+                        )
                     return
             batch = self._memory_extractor.process_turn(
                 user_message=user_message,
@@ -632,11 +639,26 @@ class ChatSessionController(QObject):
 
     @Slot(object)
     def _on_generation_finished(self, result: object) -> None:
-        self._busy = False
         if self._shutting_down:
+            self._busy = False
             return
 
         if isinstance(result, InferenceResult):
+            # Enqueue post-turn local memory extraction BEFORE releasing _busy or
+            # re-enabling chat input so the single FIFO worker thread ALWAYS executes
+            # and commits Turn N extraction before Turn N+1 generation/recall starts.
+            if (
+                self._memory_extractor is not None
+                and result.used_model
+                and self._last_submitted_user_message
+            ):
+                self.enqueue_memory_extraction(
+                    user_message=self._last_submitted_user_message,
+                    assistant_response=result.response_text,
+                    request_id=result.request_id,
+                )
+
+            self._busy = False
             if getattr(result, "resolution_source", "model") == "personal_memory":
                 meta = f"Memori pribadi lokal · {result.model_id}"
             elif result.used_model:
@@ -654,19 +676,8 @@ class ChatSessionController(QObject):
             )
             self._chat_panel.set_loading(False)
             self.turn_completed.emit(result)
-
-            # Queue bounded post-turn local memory extraction only for normal completed turns
-            if (
-                self._memory_extractor is not None
-                and result.used_model
-                and self._last_submitted_user_message
-            ):
-                self.enqueue_memory_extraction(
-                    user_message=self._last_submitted_user_message,
-                    assistant_response=result.response_text,
-                    request_id=result.request_id,
-                )
         else:
+            self._busy = False
             self._chat_panel.set_loading(False)
 
     @Slot(object)

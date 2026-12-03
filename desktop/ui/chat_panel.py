@@ -698,6 +698,7 @@ class ChatPanel(QWidget):
 
         body_label = QLabel(text, card)
         body_label.setObjectName("messageBody")
+        body_label.setTextFormat(Qt.TextFormat.PlainText)
         body_label.setWordWrap(True)
         body_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse

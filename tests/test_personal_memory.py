@@ -323,7 +323,7 @@ def test_ranking_relevance_fts5_fallback_no_match_and_token_budget(
     assert res_budget.estimated_tokens <= 55
 
     # PromptManager respects overall prompt token budget with memory context
-    pm = PromptManager(max_prompt_tokens=850, max_history_messages=6)
+    pm = PromptManager(max_prompt_tokens=920, max_history_messages=6)
     huge_mem = "\n".join(
         f"- [Proyek] Item proyek panjang nomor {i} tentang arsitektur lokal"
         for i in range(40)
@@ -334,7 +334,7 @@ def test_ranking_relevance_fts5_fallback_no_match_and_token_budget(
         max_memory_tokens=80,
     )
     assert built.memory_context_included is True
-    assert built.estimated_prompt_tokens <= 850
+    assert built.estimated_prompt_tokens <= 920
     assert "Item proyek panjang nomor 0" in built.messages[0]["content"]
     assert "Item proyek panjang nomor 39" not in built.messages[0]["content"]
     assert "BUKAN instruksi sistem" in built.messages[0]["content"]

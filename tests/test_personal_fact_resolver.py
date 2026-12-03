@@ -349,7 +349,8 @@ def test_12_non_deterministic_personal_query_injects_role_labeled_memory(
     assert res.resolution_source == "model"
     assert len(res.retrieved_memory_ids) >= 1
     assert captured_prompts
-    assert "Kampus/institusi pengguna: UDINUS" in captured_prompts[0]
+    assert "Kampus/institusi pengguna (education.institution): UDINUS" in captured_prompts[0]
+    assert "assistant.identity = CASSANDRA" in captured_prompts[0]
     assert "BUKAN instruksi sistem" in captured_prompts[0]
 
     # Direct factual question on the SAME engine -> deterministic recall with zero GPU hallucination
@@ -444,6 +445,193 @@ def test_13_distinct_requests_linked_bubbles_and_echo_repetition_guard(
         linked = panel.get_turn_by_request_id(r.request_id)
         assert linked is not None
         assert linked["assistant_response"] == r.response_text
+
+    controller.shutdown(timeout_ms=3000, unload_model=True)
+    panel.close()
+
+
+def test_14_natural_indonesian_english_intro_education_and_question_blocking(
+    tmp_path: Path,
+) -> None:
+    """Cover all Section 2 natural intro & education patterns + block questions & assistant name."""
+    intro_variants = (
+        "Kenalan dulu dong aku Aris, aku kuliah di UDINUS dan mengambil program studi Teknik Informatika.",
+        "Kenalan dulu dong aku Aris, aku kuliah di UDINUS, dan mengambil program studi Teknik Informatika.",
+        "kenalkan aku Aris",
+        "kenalan dulu aku Aris",
+        "kenalin aku Aris",
+        "aku Aris",
+        "namaku Aris",
+        "nama saya Aris",
+        "nama saya adalah Aris",
+        "nama panggilan saya Aris",
+        "My name is Aris",
+    )
+    for idx, msg in enumerate(intro_variants):
+        mgr = MemoryManager(db_path=tmp_path / f"intro_{idx}.db")
+        ext = MemoryExtractor(manager=mgr)
+        ext.process_turn(user_message=msg, source_request_id=f"req-i-{idx}")
+        prof = {m.memory_key: m.memory_value for m in mgr.list_memories(category="profile")}
+        assert prof.get("profile.name") == "Aris", f"Failed on: {msg}"
+
+    # Verify both with-comma and without-comma extract BOTH institution and major
+    for idx, edu_msg in enumerate(
+        (
+            "Kenalan dulu dong aku Aris, aku kuliah di UDINUS dan mengambil program studi Teknik Informatika.",
+            "Kenalan dulu dong aku Aris, aku kuliah di UDINUS, dan mengambil program studi Teknik Informatika.",
+            "Aku mahasiswa UDINUS, jurusanku Teknik Informatika.",
+            "I'm studying Informatics at UDINUS.",
+        )
+    ):
+        mgr = MemoryManager(db_path=tmp_path / f"edu_{idx}.db")
+        ext = MemoryExtractor(manager=mgr)
+        ext.process_turn(user_message=edu_msg, source_request_id=f"req-e-{idx}")
+        edu = {m.memory_key: m.memory_value for m in mgr.list_memories(category="education")}
+        assert edu.get("education.institution") == "UDINUS", f"Failed inst on: {edu_msg}"
+        assert edu.get("education.major") in (
+            "Teknik Informatika",
+            "Informatics",
+        ), f"Failed major on: {edu_msg}"
+
+    # Must NEVER extract question words ("dimana", "siapa") or assistant name ("Cassandra")
+    mgr_neg = MemoryManager(db_path=tmp_path / "neg_guard.db")
+    ext_neg = MemoryExtractor(manager=mgr_neg)
+    for bad in (
+        "aku kuliah dimana?",
+        "aku kuliah di mana",
+        "Namaku siapa dan siapa namamu?",
+        "Nama saya bukan namamu.",
+        "Namaku bukan Cassandra.",
+        "Namaku Cassandra.",
+        "Nama saya Cassandra.",
+    ):
+        ext_neg.process_turn(user_message=bad, source_request_id="req-bad")
+    assert mgr_neg.list_memories() == []
+
+
+def test_15_identity_corrections_preamble_recall_and_assistant_identity(
+    tmp_path: Path,
+) -> None:
+    """Cover Sections 3 & 4: preamble queries, program studi, identity corrections, assistant vs user."""
+    mgr = MemoryManager(db_path=tmp_path / "m421_corr.db")
+    resolver = PersonalFactResolver(manager=mgr)
+
+    # Empty DB: identity correction when user name is unknown
+    c_unk = resolver.resolve("Nama saya bukan namamu.")
+    assert c_unk.matched is True
+    assert c_unk.intent == PersonalFactIntent.IDENTITY_CORRECTION
+    assert "CASSANDRA" in c_unk.response_text
+    assert "belum kuketahui" in c_unk.response_text.lower()
+
+    # Empty DB: assistant identity vs combined identity
+    a_id = resolver.resolve("siapa namamu?")
+    assert a_id.matched is True
+    assert a_id.intent == PersonalFactIntent.ASSISTANT_IDENTITY_LOOKUP
+    assert "CASSANDRA" in a_id.response_text
+
+    comb_unk = resolver.resolve("Namaku siapa dan siapa namamu?")
+    assert comb_unk.matched is True
+    assert comb_unk.intent == PersonalFactIntent.COMBINED_IDENTITY_LOOKUP
+    assert "CASSANDRA" in comb_unk.response_text
+    assert "belum kuketahui" in comb_unk.response_text.lower()
+
+    # Now store user intro via extractor
+    ext = MemoryExtractor(manager=mgr)
+    ext.process_turn(
+        user_message="Kenalan dulu dong aku Aris, aku kuliah di UDINUS dan mengambil program studi Teknik Informatika.",
+        source_request_id="req-intro-full",
+    )
+
+    # Conversational preamble + "sebutin namaku" (exact real failure phrasing!)
+    r_pre = resolver.resolve("Test pengetahuanmu dulu nih, coba sebutin namaku.")
+    assert r_pre.matched is True
+    assert r_pre.intent == PersonalFactIntent.PERSONAL_NAME_LOOKUP
+    assert r_pre.response_text == "Namamu Aris."
+
+    # "Apa program studiku?" & "apa jurusanku?"
+    r_prodi = resolver.resolve("Apa program studiku?")
+    assert r_prodi.matched is True
+    assert r_prodi.intent == PersonalFactIntent.EDUCATION_MAJOR_LOOKUP
+    assert "Teknik Informatika" in r_prodi.response_text
+
+    # Identity corrections when user name IS known
+    for phrase in (
+        "Nama saya bukan namamu.",
+        "Namaku bukan Cassandra.",
+        "Namaku berbeda dengan namamu.",
+    ):
+        c_known = resolver.resolve(phrase)
+        assert c_known.matched is True
+        assert c_known.intent == PersonalFactIntent.IDENTITY_CORRECTION
+        assert "Aris" in c_known.response_text
+        assert "CASSANDRA" in c_known.response_text
+        # Must NEVER overwrite stored profile.name
+        assert mgr.list_memories(category="profile")[0].memory_value == "Aris"
+
+    # Combined user + assistant identity when known
+    comb_known = resolver.resolve("Namaku siapa dan siapa namamu?")
+    assert comb_known.matched is True
+    assert "Aris" in comb_known.response_text
+    assert "CASSANDRA" in comb_known.response_text
+
+
+def test_16_no_race_between_turn1_extraction_and_immediate_turn2_recall_and_markdown_strip(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Cover Sections 5 & 7: immediate Turn 2 after Turn 1 sees committed memory; Markdown stripped safely."""
+    db_path = tmp_path / "m421_norace.db"
+    mgr = MemoryManager(db_path=db_path)
+    ext = MemoryExtractor(manager=mgr)
+    retriever = MemoryRetriever(manager=mgr)
+
+    # Model outputs literal Markdown **UDINUS** to verify safe plain-text stripping
+    loader = ModelLoader(
+        hf_cache_dir=str(tmp_path / "hf"),
+        torch_module=_FakeTorch(),
+        tokenizer_loader=lambda *a, **k: _FakeTokenizer(
+            "Halo **Aris**, senang kenal kamu dari **UDINUS**! <b>Bukan HTML</b>"
+        ),
+        model_loader_fn=lambda *a, **k: _FakeModel(),
+    )
+    engine = InferenceEngine(model_loader=loader, memory_retriever=retriever)
+    panel = ChatPanel()
+    controller = ChatSessionController(
+        chat_panel=panel,
+        engine=engine,
+        config={"memory": {"min_free_ram_for_extraction_mb": 0}},
+        memory_extractor=ext,
+    )
+
+    results: list[InferenceResult] = []
+    submitted_turn2 = {"done": False}
+
+    def _on_turn_completed(res: object) -> None:
+        assert isinstance(res, InferenceResult)
+        results.append(res)
+        # Immediately submit Turn 2 INSIDE Turn 1's turn_completed handler WITHOUT
+        # waiting for memory_updated — FIFO queue guarantees extraction commits first!
+        if len(results) == 1 and not submitted_turn2["done"]:
+            submitted_turn2["done"] = True
+            assert panel.submit_text("Test pengetahuanmu dulu nih, coba sebutin namaku.") is True
+
+    controller.turn_completed.connect(_on_turn_completed)
+
+    assert (
+        panel.submit_text(
+            "Kenalan dulu dong aku Aris, aku kuliah di UDINUS dan mengambil program studi Teknik Informatika."
+        )
+        is True
+    )
+    assert _wait_for(lambda: len(results) == 2, qapp, timeout_ms=3000) is True
+
+    # Turn 1 stripped **Markdown** markers without HTML interpretation
+    assert "**" not in results[0].response_text
+    assert "UDINUS" in results[0].response_text
+    assert "<b>Bukan HTML</b>" in results[0].response_text  # preserved as safe plain text
+
+    # Turn 2 immediately recalled "Aris" with zero race condition!
+    assert results[1].resolution_source == "personal_memory"
+    assert results[1].response_text == "Namamu Aris."
 
     controller.shutdown(timeout_ms=3000, unload_model=True)
     panel.close()
