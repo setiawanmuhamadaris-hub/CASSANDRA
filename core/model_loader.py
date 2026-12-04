@@ -792,17 +792,18 @@ class ModelLoader:
     def unload(self) -> MemorySnapshot:
         """Safely release model weights and free GPU VRAM."""
         with self._lock:
-            torch_module = None
-            try:
-                torch_module = self._get_torch()
-            except ModelLoaderError:
-                torch_module = None
-
             was_loaded = self._model is not None or self._tokenizer is not None
+            torch_module = self._injected_torch or sys.modules.get("torch")
+            if torch_module is None and was_loaded:
+                try:
+                    torch_module = self._get_torch()
+                except ModelLoaderError:
+                    torch_module = None
+
             self._cleanup_partial(torch_module)
             self._state = ModelState.UNLOADED
             self._last_error = None
-            snapshot = measure_memory_snapshot(torch_module)
+            snapshot = measure_memory_snapshot(torch_module, allow_import=False)
             if was_loaded:
                 logger.info(
                     "Model '%s' unloaded | VRAM allocated=%.1f MiB, free=%.1f MiB",

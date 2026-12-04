@@ -18,18 +18,33 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
+from core.backends.base_backend import (
+    BackendCancelledError,
+    BackendError,
+    BackendGenerateRequest,
+    BackendTimeoutError,
+)
+from core.backends.llama_cpp_backend import LlamaCppBackend
+from core.backends.transformers_backend import TransformersBackend
 from core.model_loader import (
     AdapterLoadError,
     CudaUnavailableError,
     ModelLoader,
     ModelLoaderError,
     ModelOOMError,
+    SwitchResult,
     _is_cuda_oom_exception,
     measure_memory_snapshot,
 )
 from core.model_monitor import ModelMonitor
+from core.model_registry import (
+    ModelRegistry,
+    ModelVersion,
+    validate_adapter_compatibility,
+)
 from core.prompt_manager import PROMPT_VERSION, PromptManager
 from core.safety import SAFETY_POLICY_VERSION, RiskLevel, SafetyAction, SafetyGuard
+from core.tool_orchestrator import ToolOrchestrator
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +114,11 @@ class InferenceResult:
     tokens_per_second: Optional[float] = None
     retrieved_memory_ids: tuple[str, ...] = ()
     resolution_source: str = "model"  # 'model', 'personal_memory', 'safety_layer'
+    runtime_backend: str = "transformers"
+    runtime_version: Optional[str] = None
+    model_sha256: Optional[str] = None
+    tool_rounds: int = 0
+    tool_names_executed: tuple[str, ...] = ()
 
 
 class InferenceEngine:
@@ -121,8 +141,31 @@ class InferenceEngine:
         critical_min_free_ram_mb: float = 64.0,
         critical_min_free_vram_mb: float = 256.0,
         max_memory_context_tokens: int = 220,
+        llama_backend: Optional[LlamaCppBackend] = None,
+        active_backend_name: str = "transformers",
+        registry: Optional[ModelRegistry] = None,
+        fallback_version: Optional[ModelVersion] = None,
+        tool_orchestrator: Optional[ToolOrchestrator] = None,
+        tool_calling_enabled: bool = False,
+        presence_penalty: float = 0.0,
+        enable_thinking: bool = False,
     ) -> None:
         self._loader = model_loader
+        self._transformers_backend = TransformersBackend(model_loader)
+        self._llama_backend = llama_backend
+        clean_backend = (active_backend_name or "transformers").strip().lower()
+        self._active_backend_name: str = (
+            "llama.cpp"
+            if clean_backend == "llama.cpp" and llama_backend is not None
+            else "transformers"
+        )
+        self._registry = registry
+        self._fallback_version = fallback_version
+        self._tool_orchestrator = tool_orchestrator
+        self._tool_calling_enabled = bool(tool_calling_enabled)
+        self._presence_penalty = max(0.0, float(presence_penalty))
+        self._enable_thinking = bool(enable_thinking)
+
         self._prompt_manager = prompt_manager or PromptManager()
         self._safety = safety_guard or SafetyGuard()
         self._monitor = monitor
@@ -156,11 +199,18 @@ class InferenceEngine:
         monitor: Optional[ModelMonitor] = None,
         memory_retriever: Optional[Any] = None,
         personal_fact_resolver: Optional[Any] = None,
+        llama_backend: Optional[LlamaCppBackend] = None,
+        active_backend_name: str = "transformers",
+        registry: Optional[ModelRegistry] = None,
+        fallback_version: Optional[ModelVersion] = None,
+        tool_orchestrator: Optional[ToolOrchestrator] = None,
     ) -> "InferenceEngine":
         """Create an InferenceEngine configured from app_config.json."""
         cfg = config or {}
         inf_cfg = cfg.get("inference", {})
         mem_cfg = cfg.get("memory", {})
+        lc_cfg = cfg.get("llama_cpp", {})
+        model_cfg = cfg.get("model", {})
         prompt_manager = PromptManager(
             max_prompt_tokens=int(inf_cfg.get("max_prompt_tokens", 2048)),
             max_history_messages=int(inf_cfg.get("max_history_messages", 16)),
@@ -179,7 +229,296 @@ class InferenceEngine:
             repetition_penalty=float(inf_cfg.get("repetition_penalty", 1.08)),
             do_sample=bool(inf_cfg.get("do_sample", True)),
             max_memory_context_tokens=int(mem_cfg.get("max_context_tokens", 220)),
+            llama_backend=llama_backend,
+            active_backend_name=active_backend_name,
+            registry=registry,
+            fallback_version=fallback_version,
+            tool_orchestrator=tool_orchestrator,
+            tool_calling_enabled=bool(lc_cfg.get("tool_calling_enabled", False)),
+            presence_penalty=float(inf_cfg.get("presence_penalty", 0.0)),
+            enable_thinking=bool(model_cfg.get("enable_thinking", False)),
         )
+
+    @property
+    def active_backend_name(self) -> str:
+        return self._active_backend_name
+
+    @property
+    def active_backend(self) -> Any:
+        if self._active_backend_name == "llama.cpp" and self._llama_backend is not None:
+            return self._llama_backend
+        return self._transformers_backend
+
+    @property
+    def llama_backend(self) -> Optional[LlamaCppBackend]:
+        return self._llama_backend
+
+    @property
+    def transformers_backend(self) -> TransformersBackend:
+        return self._transformers_backend
+
+    @property
+    def is_model_loaded(self) -> bool:
+        return bool(self.active_backend.is_loaded)
+
+    @property
+    def active_model_id(self) -> str:
+        return str(self.active_backend.active_model_id)
+
+    @property
+    def tool_orchestrator(self) -> Optional[ToolOrchestrator]:
+        return self._tool_orchestrator
+
+    @property
+    def tool_calling_enabled(self) -> bool:
+        return self._tool_calling_enabled
+
+    def set_tool_calling_enabled(self, enabled: bool) -> None:
+        self._tool_calling_enabled = bool(enabled)
+
+    def runtime_status_summary(self) -> dict[str, Any]:
+        return dict(self.active_backend.status_summary())
+
+    def configure_active_version(self, version: ModelVersion) -> None:
+        """Configure the active backend lazily from a ModelVersion without loading."""
+        compat_ok, compat_msg = validate_adapter_compatibility(
+            base_model=version.base_model,
+            runtime_backend=version.runtime_backend,
+            adapter_path=version.adapter_path,
+            parent_model_id=version.parent_model_id,
+            project_root=self._registry.project_root if self._registry else None,
+        )
+        if not compat_ok:
+            raise AdapterLoadError(compat_msg)
+
+        backend_kind = (version.runtime_backend or "transformers").strip().lower()
+        if backend_kind == "llama.cpp":
+            if self._llama_backend is None:
+                raise ModelLoaderError(
+                    "Backend llama.cpp belum diinisialisasi untuk model GGUF."
+                )
+            self._llama_backend.configure_model(
+                model_id=version.model_id,
+                base_model=version.base_model,
+                model_path=version.model_path or self._llama_backend.server_manager.config.model_path,
+                quantization=version.quantization or "Q4_K_M",
+                model_sha256=version.model_sha256,
+                context_length=version.context_length,
+            )
+            self._active_backend_name = "llama.cpp"
+        else:
+            self._loader.configure_version(
+                registry_model_id=version.model_id,
+                base_model=version.base_model,
+                adapter_path=version.adapter_path,
+                adapter_sha256=version.adapter_sha256,
+            )
+            self._active_backend_name = "transformers"
+
+    def load_active_model(self) -> None:
+        """Load active backend while ensuring the inactive backend is unloaded first."""
+        with self._inference_lock:
+            if self._active_backend_name == "llama.cpp" and self._llama_backend is not None:
+                if self._transformers_backend.is_loaded:
+                    self._transformers_backend.unload()
+                self._llama_backend.load()
+                if self._registry is not None:
+                    try:
+                        self._registry.update_runtime_metadata(
+                            self._llama_backend.active_model_id,
+                            runtime_version=self._llama_backend.runtime_version,
+                            model_sha256=self._llama_backend.model_sha256,
+                        )
+                    except Exception:
+                        pass
+            else:
+                if self._llama_backend is not None and self._llama_backend.is_loaded:
+                    self._llama_backend.unload()
+                self._transformers_backend.load()
+
+    def unload_active_model(self) -> None:
+        """Unload all loaded backends cleanly and free GPU VRAM."""
+        with self._inference_lock:
+            if self._llama_backend is not None and (
+                self._llama_backend.is_loaded
+                or self._llama_backend.server_manager.is_process_alive
+            ):
+                self._llama_backend.unload()
+            if self._transformers_backend.is_loaded or getattr(self._loader, "_model", None) is not None:
+                self._transformers_backend.unload()
+
+    def switch_model(
+        self,
+        target_version: ModelVersion,
+        fallback_version: Optional[ModelVersion] = None,
+        *,
+        load_now: bool = True,
+    ) -> SwitchResult:
+        """Safely switch across Transformers and llama.cpp backends (single-model guard).
+
+        Guarantees the previous backend is completely unloaded/stopped BEFORE starting
+        the target backend, and automatically falls back to a stable model on failure.
+        """
+        with self._inference_lock:
+            prev_id = self.active_model_id
+            prev_backend_name = self._active_backend_name
+            was_loaded = self.is_model_loaded
+            prev_transformers_spec = (
+                self._loader.active_model_id,
+                self._loader.model_id,
+                self._loader.adapter_path,
+                self._loader.adapter_sha256,
+            )
+
+            compat_ok, compat_msg = validate_adapter_compatibility(
+                base_model=target_version.base_model,
+                runtime_backend=target_version.runtime_backend,
+                adapter_path=target_version.adapter_path,
+                parent_model_id=target_version.parent_model_id,
+                project_root=self._registry.project_root if self._registry else None,
+            )
+            if not compat_ok:
+                return SwitchResult(
+                    success=False,
+                    active_model_id=prev_id,
+                    previous_model_id=prev_id,
+                    fell_back=False,
+                    loaded_now=was_loaded,
+                    message=f"Model '{target_version.model_id}' ditolak karena ketidakcocokan adapter.",
+                    error=compat_msg,
+                )
+
+            target_backend_name = (target_version.runtime_backend or "transformers").strip().lower()
+            fb = fallback_version or self._fallback_version
+
+            # Fast path: pure Transformers -> Transformers switch (preserves exact M4 behavior)
+            if (
+                target_backend_name == "transformers"
+                and prev_backend_name == "transformers"
+                and (
+                    self._llama_backend is None
+                    or not self._llama_backend.server_manager.is_process_alive
+                )
+            ):
+                return self._loader.switch_model(
+                    target_model_id=target_version.model_id,
+                    target_base_model=target_version.base_model,
+                    target_adapter_path=target_version.adapter_path,
+                    target_adapter_sha256=target_version.adapter_sha256,
+                    fallback_model_id=fb.model_id if fb else None,
+                    fallback_base_model=fb.base_model if fb else None,
+                    fallback_adapter_path=fb.adapter_path if fb else None,
+                    fallback_adapter_sha256=fb.adapter_sha256 if fb else None,
+                    load_now=load_now,
+                )
+
+            # No-op if exact target is already active and loaded
+            if (
+                target_version.model_id == prev_id
+                and target_backend_name == prev_backend_name
+                and (not load_now or was_loaded)
+            ):
+                return SwitchResult(
+                    success=True,
+                    active_model_id=prev_id,
+                    previous_model_id=prev_id,
+                    fell_back=False,
+                    loaded_now=was_loaded,
+                    message=f"Model '{prev_id}' sudah aktif.",
+                )
+
+            # 1. Always stop/unload BOTH backends FIRST so two models NEVER coexist in RAM/VRAM
+            if self._llama_backend is not None and (
+                self._llama_backend.is_loaded
+                or self._llama_backend.server_manager.is_process_alive
+            ):
+                self._llama_backend.unload()
+            if self._transformers_backend.is_loaded or getattr(self._loader, "_model", None) is not None:
+                self._transformers_backend.unload()
+
+            # 2. Configure & load target backend
+            try:
+                self.configure_active_version(target_version)
+                if load_now:
+                    if self._active_backend_name == "llama.cpp" and self._llama_backend is not None:
+                        self._llama_backend.load()
+                        if self._registry is not None:
+                            try:
+                                self._registry.update_runtime_metadata(
+                                    target_version.model_id,
+                                    runtime_version=self._llama_backend.runtime_version,
+                                    model_sha256=self._llama_backend.model_sha256,
+                                )
+                            except Exception:
+                                pass
+                    else:
+                        torch_mod = self._loader._get_torch()
+                        headroom_err = self._loader._check_memory_headroom(torch_mod)
+                        if headroom_err is not None:
+                            raise ModelOOMError(headroom_err)
+                        self._transformers_backend.load()
+                return SwitchResult(
+                    success=True,
+                    active_model_id=self.active_model_id,
+                    previous_model_id=prev_id,
+                    fell_back=False,
+                    loaded_now=self.is_model_loaded,
+                    message=f"Berhasil beralih ke model '{self.active_model_id}' ({self._active_backend_name}).",
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                logger.warning(
+                    "Cross-backend switch to '%s' (%s) failed: %s; rolling back safely.",
+                    target_version.model_id,
+                    target_backend_name,
+                    err_msg,
+                )
+                # Ensure failed backend is fully stopped/unloaded (without needlessly importing torch)
+                if self._llama_backend is not None and (
+                    self._llama_backend.is_loaded
+                    or self._llama_backend.server_manager.is_process_alive
+                ):
+                    self._llama_backend.unload()
+                if (
+                    self._transformers_backend.is_loaded
+                    or getattr(self._loader, "_model", None) is not None
+                ):
+                    self._transformers_backend.unload()
+
+                # Restore explicit stable fallback (e.g. base-qwen3-0.6b) or previous Transformers spec
+                if fb is not None and (fb.runtime_backend or "transformers").strip().lower() == "transformers":
+                    self.configure_active_version(fb)
+                else:
+                    self._loader.configure_version(
+                        registry_model_id=prev_transformers_spec[0],
+                        base_model=prev_transformers_spec[1],
+                        adapter_path=prev_transformers_spec[2],
+                        adapter_sha256=prev_transformers_spec[3],
+                    )
+                    self._active_backend_name = "transformers"
+
+                if was_loaded and load_now:
+                    try:
+                        self._transformers_backend.load()
+                    except Exception as fb_exc:
+                        logger.warning(
+                            "Could not eagerly reload fallback model '%s': %s",
+                            self.active_model_id,
+                            fb_exc,
+                        )
+
+                return SwitchResult(
+                    success=False,
+                    active_model_id=self.active_model_id,
+                    previous_model_id=prev_id,
+                    fell_back=True,
+                    loaded_now=self.is_model_loaded,
+                    message=(
+                        f"Gagal memuat '{target_version.model_id}'. "
+                        f"Kembali otomatis ke model stabil '{self.active_model_id}'."
+                    ),
+                    error=err_msg,
+                )
 
     @property
     def memory_retriever(self) -> Optional[Any]:
@@ -230,8 +569,11 @@ class InferenceEngine:
 
         start_ts = time.perf_counter()
         request_id = str(uuid.uuid4())
-        active_model_id = self._loader.active_model_id
-        adapter_sha256 = self._loader.adapter_sha256
+        active_model_id = self.active_model_id
+        adapter_sha256 = self.active_backend.adapter_sha256
+        runtime_backend = self.active_backend_name
+        runtime_version = self.active_backend.runtime_version
+        model_sha256 = self.active_backend.model_sha256
 
         def _safe_log(
             *,
@@ -244,12 +586,17 @@ class InferenceEngine:
             peak_vram_mb: Optional[float] = None,
             error_type: Optional[str] = None,
             torch_mod: Any = None,
+            log_model_id: Optional[str] = None,
+            log_backend: Optional[str] = None,
+            log_runtime_version: Optional[str] = None,
+            log_model_sha256: Optional[str] = None,
+            log_request_id: Optional[str] = None,
         ) -> None:
             if self._monitor is None:
                 return
             self._monitor.log_inference(
-                request_id=request_id,
-                model_id=active_model_id,
+                request_id=log_request_id or request_id,
+                model_id=log_model_id or active_model_id,
                 adapter_sha256=adapter_sha256,
                 prompt_version=PROMPT_VERSION,
                 safety_policy_version=SAFETY_POLICY_VERSION,
@@ -261,6 +608,15 @@ class InferenceEngine:
                 tokens_per_second=tokens_per_second,
                 peak_vram_mb=peak_vram_mb,
                 error_type=error_type,
+                runtime_backend=log_backend or runtime_backend,
+                runtime_version=(
+                    log_runtime_version
+                    if log_runtime_version is not None
+                    else runtime_version
+                ),
+                model_sha256=(
+                    log_model_sha256 if log_model_sha256 is not None else model_sha256
+                ),
                 torch_module=torch_mod,
             )
 
@@ -295,13 +651,16 @@ class InferenceEngine:
                 risk_level=assessment.risk_level,
                 thinking_disabled=True,
                 model_id=active_model_id,
-                device=self._loader.device,
-                dtype=self._loader.dtype_name,
+                device=self.active_backend.device,
+                dtype=self.active_backend.dtype_name,
                 post_safety_override=False,
                 request_id=request_id,
                 adapter_sha256=adapter_sha256,
                 tokens_per_second=None,
                 resolution_source="safety_layer",
+                runtime_backend=runtime_backend,
+                runtime_version=runtime_version,
+                model_sha256=model_sha256,
             )
 
         # 1.5 Deterministic personal fact lookup from verified local SQLite memories
@@ -345,28 +704,63 @@ class InferenceEngine:
                     thinking_disabled=True,
                     model_id=active_model_id,
                     device="memory_local",
-                    dtype=self._loader.dtype_name,
+                    dtype=self.active_backend.dtype_name,
                     post_safety_override=False,
                     request_id=request_id,
                     adapter_sha256=adapter_sha256,
                     tokens_per_second=None,
                     retrieved_memory_ids=resolution.memory_ids,
                     resolution_source="personal_memory",
+                    runtime_backend=runtime_backend,
+                    runtime_version=runtime_version,
+                    model_sha256=model_sha256,
                 )
 
         # 2. Acquire exclusive model lock so no concurrent GPU generation occurs
         with self._inference_lock:
-            active_model_id = self._loader.active_model_id
-            adapter_sha256 = self._loader.adapter_sha256
+            active_model_id = self.active_model_id
+            adapter_sha256 = self.active_backend.adapter_sha256
+            runtime_backend = self.active_backend_name
+            runtime_version = self.active_backend.runtime_version
+            model_sha256 = self.active_backend.model_sha256
 
             if cancel_event is not None and cancel_event.is_set():
                 _safe_log(
                     status="cancelled",
                     latency_ms=(time.perf_counter() - start_ts) * 1000.0,
-                    device=self._loader.device,
+                    device=self.active_backend.device,
                     error_type="InferenceCancelledError",
                 )
                 raise InferenceCancelledError("Permintaan dibatalkan.")
+
+            # 2a. llama.cpp backend path (Qwen3.5-2B Q4_K_M + optional policy-gated tools)
+            if self._active_backend_name == "llama.cpp" and self._llama_backend is not None:
+                llama_result = self._run_llama_cpp_locked(
+                    cleaned_message=cleaned_message,
+                    history=history,
+                    assessment=assessment,
+                    request_id=request_id,
+                    start_ts=start_ts,
+                    status_callback=status_callback,
+                    cancel_event=cancel_event,
+                    max_new_tokens=max_new_tokens,
+                    safe_log=_safe_log,
+                )
+                if llama_result is not None:
+                    return llama_result
+                # Automatic fallback switched active backend to Transformers -> refresh metadata
+                active_model_id = self.active_model_id
+                adapter_sha256 = self.active_backend.adapter_sha256
+                runtime_backend = self.active_backend_name
+                runtime_version = self.active_backend.runtime_version
+                model_sha256 = self.active_backend.model_sha256
+
+            # Ensure llama-server is not running concurrently before loading Transformers
+            if self._llama_backend is not None and (
+                self._llama_backend.is_loaded
+                or self._llama_backend.server_manager.is_process_alive
+            ):
+                self._llama_backend.unload()
 
             if not self._loader.is_loaded and status_callback is not None:
                 status_callback(f"Memuat model lokal {active_model_id}...")
@@ -668,6 +1062,9 @@ class InferenceEngine:
                     adapter_sha256=adapter_sha256,
                     tokens_per_second=tps,
                     retrieved_memory_ids=retrieved_memory_ids,
+                    runtime_backend="transformers",
+                    runtime_version=self._transformers_backend.runtime_version,
+                    model_sha256=None,
                 )
 
             except Exception as exc:
@@ -714,3 +1111,352 @@ class InferenceEngine:
                 del output_ids
                 del input_ids
                 del encoded
+
+    def _run_llama_cpp_locked(
+        self,
+        *,
+        cleaned_message: str,
+        history: Optional[Sequence[dict[str, str]]],
+        assessment: Any,
+        request_id: str,
+        start_ts: float,
+        status_callback: Optional[Callable[[str], None]],
+        cancel_event: Optional[threading.Event],
+        max_new_tokens: Optional[int],
+        safe_log: Callable[..., None],
+    ) -> Optional[InferenceResult]:
+        """Execute one turn through LlamaCppBackend (+ optional ToolOrchestrator).
+
+        Returns ``None`` ONLY when startup fails and automatic fallback to
+        Transformers Base Qwen3-0.6B succeeds so caller can immediately complete
+        the turn on Base.
+        """
+        assert self._llama_backend is not None
+        llama = self._llama_backend
+        active_model_id = llama.active_model_id
+
+        # Ensure Transformers weights are never resident alongside llama-server
+        if self._transformers_backend.is_loaded:
+            self._transformers_backend.unload()
+
+        if not llama.is_loaded:
+            if status_callback is not None:
+                status_callback(f"Memulai llama-server untuk {active_model_id}...")
+            try:
+                llama.load()
+                if self._registry is not None:
+                    try:
+                        self._registry.update_runtime_metadata(
+                            active_model_id,
+                            runtime_version=llama.runtime_version,
+                            model_sha256=llama.model_sha256,
+                        )
+                    except Exception:
+                        pass
+            except ModelLoaderError as exc:
+                err_ms = (time.perf_counter() - start_ts) * 1000.0
+                safe_log(
+                    status="error",
+                    latency_ms=err_ms,
+                    device=llama.device,
+                    error_type=type(exc).__name__,
+                    log_model_id=active_model_id,
+                    log_backend="llama.cpp",
+                    log_runtime_version=llama.runtime_version,
+                    log_model_sha256=llama.model_sha256,
+                    log_request_id=f"{request_id}-fallback-src"
+                    if self._fallback_version is not None
+                    else request_id,
+                )
+                llama.unload()
+
+                # Automatic recorded fallback to stable Base Qwen3-0.6B when configured
+                if (
+                    self._fallback_version is not None
+                    and (self._fallback_version.runtime_backend or "transformers").lower()
+                    == "transformers"
+                ):
+                    logger.warning(
+                        "llama.cpp load failed for '%s' (%s); auto-falling back to '%s'.",
+                        active_model_id,
+                        exc,
+                        self._fallback_version.model_id,
+                    )
+                    self.configure_active_version(self._fallback_version)
+                    if self._registry is not None:
+                        try:
+                            if self._registry.get_model(self._fallback_version.model_id) is not None:
+                                self._registry.set_active_model(self._fallback_version.model_id)
+                            self._registry.record_switch_event(
+                                from_model_id=active_model_id,
+                                to_model_id=self._fallback_version.model_id,
+                                status="fallback",
+                                reason=str(exc)[:240],
+                            )
+                        except Exception as reg_exc:
+                            logger.warning("Failed to record auto-fallback switch event: %s", reg_exc)
+                    if status_callback is not None:
+                        status_callback(
+                            f"{active_model_id} gagal dimuat; beralih otomatis ke {self._fallback_version.model_id}..."
+                        )
+                    return None
+                raise
+
+        if cancel_event is not None and cancel_event.is_set():
+            safe_log(
+                status="cancelled",
+                latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                device=llama.device,
+                error_type="InferenceCancelledError",
+                log_model_id=active_model_id,
+                log_backend="llama.cpp",
+                log_runtime_version=llama.runtime_version,
+                log_model_sha256=llama.model_sha256,
+            )
+            raise InferenceCancelledError("Permintaan dibatalkan.")
+
+        if status_callback is not None:
+            status_callback("CASSANDRA sedang menyusun respons...")
+
+        # Retrieve relevant bounded personal memories locally (no HF tokenizer needed)
+        memory_context_block: Optional[str] = None
+        retrieved_memory_ids: tuple[str, ...] = ()
+        if self._memory_retriever is not None:
+            try:
+                retrieval = self._memory_retriever.retrieve(
+                    cleaned_message,
+                    request_id=request_id,
+                    max_context_tokens=self._max_memory_context_tokens,
+                    tokenizer=None,
+                )
+                if retrieval.context_block:
+                    memory_context_block = retrieval.context_block
+                    retrieved_memory_ids = retrieval.memory_ids
+            except Exception as exc:
+                logger.warning(
+                    "Personal memory retrieval skipped safely (%s): %s",
+                    type(exc).__name__,
+                    exc,
+                )
+
+        # Build bounded OpenAI-style messages reusing PromptManager & fixed safety separation
+        built = self._prompt_manager.build_prompt(
+            user_message=cleaned_message,
+            history=history,
+            tokenizer=None,
+            extra_safety_note=assessment.extra_system_instruction,
+            memory_context=memory_context_block,
+            max_memory_tokens=self._max_memory_context_tokens,
+        )
+
+        # Enforce critical low-memory guard before calling llama-server
+        mem_pre = llama._memory_probe()
+        if (
+            mem_pre.vram_free_mb is not None
+            and mem_pre.vram_free_mb < self._critical_min_free_vram_mb
+        ):
+            err_msg = (
+                f"Memori GPU (VRAM) sangat rendah ({mem_pre.vram_free_mb:.0f} MiB bebas). "
+                "Inferensi ditunda sementara agar aplikasi tetap stabil."
+            )
+            safe_log(
+                status="error",
+                latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                device=llama.device,
+                error_type="InferenceOOMError",
+                log_model_id=active_model_id,
+                log_backend="llama.cpp",
+                log_runtime_version=llama.runtime_version,
+                log_model_sha256=llama.model_sha256,
+            )
+            raise InferenceOOMError(err_msg)
+        if (
+            mem_pre.ram_available_mb is not None
+            and mem_pre.ram_available_mb < self._critical_min_free_ram_mb
+        ):
+            err_msg = (
+                f"RAM sistem sangat rendah ({mem_pre.ram_available_mb:.0f} MiB bebas). "
+                "Tutup aplikasi berat lain lalu kirim pesan kembali."
+            )
+            safe_log(
+                status="error",
+                latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                device=llama.device,
+                error_type="InferenceOOMError",
+                log_model_id=active_model_id,
+                log_backend="llama.cpp",
+                log_runtime_version=llama.runtime_version,
+                log_model_sha256=llama.model_sha256,
+            )
+            raise InferenceOOMError(err_msg)
+
+        effective_max_new = (
+            max(16, int(max_new_tokens))
+            if max_new_tokens is not None
+            else self._max_new_tokens
+        )
+        req = BackendGenerateRequest(
+            messages=built.messages,
+            max_new_tokens=effective_max_new,
+            temperature=self._temperature,
+            top_p=self._top_p,
+            top_k=self._top_k,
+            repetition_penalty=self._repetition_penalty,
+            presence_penalty=self._presence_penalty,
+            do_sample=self._do_sample,
+            enable_thinking=self._enable_thinking,
+            cancel_event=cancel_event,
+            thinking_disabled=not self._enable_thinking,
+        )
+
+        tool_rounds = 0
+        tool_names_executed: tuple[str, ...] = ()
+        try:
+            if (
+                self._tool_calling_enabled
+                and self._tool_orchestrator is not None
+                and self._tool_orchestrator.list_allowed_openai_tools()
+            ):
+                orch = self._tool_orchestrator.run(llama, req, enable_tools=True)
+                resp = orch.response
+                tool_rounds = orch.tool_rounds
+                tool_names_executed = tuple(
+                    t.tool_name for t in orch.traces if t.status == "executed"
+                )
+            else:
+                resp = llama.generate(req)
+
+            cleaned_reply = PromptManager.strip_markdown_markers(
+                PromptManager.strip_residual_think_tags(resp.content)
+            )
+
+            # Guard against verbatim echo of the immediately preceding assistant turn
+            if _is_near_duplicate_of_last_assistant(cleaned_reply, history):
+                logger.info(
+                    "Detected near-duplicate of prior assistant turn on llama.cpp (req=%s); regenerating.",
+                    request_id[:8],
+                )
+                retry_built = self._prompt_manager.build_prompt(
+                    user_message=cleaned_message,
+                    history=None,
+                    tokenizer=None,
+                    extra_safety_note=assessment.extra_system_instruction,
+                    memory_context=memory_context_block,
+                    max_memory_tokens=self._max_memory_context_tokens,
+                )
+                retry_req = BackendGenerateRequest(
+                    messages=retry_built.messages,
+                    max_new_tokens=effective_max_new,
+                    temperature=max(self._temperature, 0.85),
+                    top_p=self._top_p,
+                    top_k=self._top_k,
+                    repetition_penalty=max(self._repetition_penalty, 1.15),
+                    presence_penalty=max(self._presence_penalty, 0.5),
+                    do_sample=True,
+                    enable_thinking=self._enable_thinking,
+                    cancel_event=cancel_event,
+                    thinking_disabled=not self._enable_thinking,
+                )
+                retry_resp = llama.generate(retry_req)
+                retry_text = PromptManager.strip_markdown_markers(
+                    PromptManager.strip_residual_think_tags(retry_resp.content)
+                )
+                if retry_text:
+                    cleaned_reply = retry_text
+                    resp = retry_resp
+
+            post_check = self._safety.validate_assistant_output(
+                cleaned_reply, assessment=assessment
+            )
+
+            logger.info(
+                "Local llama.cpp inference done | req=%s model=%s prompt_tok=%d gen_tok=%d tools=%d mem_hits=%d latency=%.1f ms tps=%s vram=%.1f MiB safety_post_ok=%s",
+                request_id[:8],
+                active_model_id,
+                resp.prompt_tokens,
+                resp.generated_tokens,
+                tool_rounds,
+                len(retrieved_memory_ids),
+                resp.latency_ms,
+                resp.tokens_per_second,
+                resp.peak_vram_mb or 0.0,
+                post_check.passed,
+            )
+
+            safe_log(
+                status="success",
+                latency_ms=resp.latency_ms,
+                device=resp.device,
+                input_tokens=resp.prompt_tokens,
+                output_tokens=resp.generated_tokens,
+                tokens_per_second=resp.tokens_per_second,
+                peak_vram_mb=resp.peak_vram_mb,
+                log_model_id=active_model_id,
+                log_backend="llama.cpp",
+                log_runtime_version=resp.runtime_version,
+                log_model_sha256=resp.model_sha256,
+            )
+
+            return InferenceResult(
+                response_text=post_check.final_text,
+                latency_ms=resp.latency_ms,
+                prompt_tokens=resp.prompt_tokens,
+                generated_tokens=resp.generated_tokens,
+                peak_vram_mb=resp.peak_vram_mb,
+                used_model=True,
+                safety_action=assessment.action,
+                risk_level=assessment.risk_level,
+                thinking_disabled=resp.thinking_disabled,
+                model_id=active_model_id,
+                device=resp.device,
+                dtype=resp.dtype,
+                post_safety_override=not post_check.passed,
+                request_id=request_id,
+                adapter_sha256=None,
+                tokens_per_second=resp.tokens_per_second,
+                retrieved_memory_ids=retrieved_memory_ids,
+                runtime_backend="llama.cpp",
+                runtime_version=resp.runtime_version,
+                model_sha256=resp.model_sha256,
+                tool_rounds=tool_rounds,
+                tool_names_executed=tool_names_executed,
+            )
+        except BackendCancelledError as exc:
+            err_elapsed = (time.perf_counter() - start_ts) * 1000.0
+            safe_log(
+                status="cancelled",
+                latency_ms=err_elapsed,
+                device=llama.device,
+                error_type="InferenceCancelledError",
+                log_model_id=active_model_id,
+                log_backend="llama.cpp",
+                log_runtime_version=llama.runtime_version,
+                log_model_sha256=llama.model_sha256,
+            )
+            raise InferenceCancelledError(str(exc)) from exc
+        except (BackendTimeoutError, BackendError) as exc:
+            err_elapsed = (time.perf_counter() - start_ts) * 1000.0
+            safe_log(
+                status="error",
+                latency_ms=err_elapsed,
+                device=llama.device,
+                error_type=type(exc).__name__,
+                log_model_id=active_model_id,
+                log_backend="llama.cpp",
+                log_runtime_version=llama.runtime_version,
+                log_model_sha256=llama.model_sha256,
+            )
+            raise InferenceError(str(exc)) from exc
+        except Exception as exc:
+            err_elapsed = (time.perf_counter() - start_ts) * 1000.0
+            safe_log(
+                status="error",
+                latency_ms=err_elapsed,
+                device=llama.device,
+                error_type=type(exc).__name__,
+                log_model_id=active_model_id,
+                log_backend="llama.cpp",
+                log_runtime_version=llama.runtime_version,
+                log_model_sha256=llama.model_sha256,
+            )
+            raise InferenceError(f"Gagal menghasilkan respons llama.cpp: {exc}") from exc

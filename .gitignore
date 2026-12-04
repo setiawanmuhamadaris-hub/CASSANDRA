@@ -36,6 +36,13 @@ models/base/*
 !models/base/.gitkeep
 models/adapters/*
 !models/adapters/.gitkeep
+models/gguf/
+
+# Managed local runtime binaries (never commit executables)
+tools/llama.cpp/
+
+# Local personal memory exports
+data/memory/
 
 # Logs & OS artifacts
 *.log

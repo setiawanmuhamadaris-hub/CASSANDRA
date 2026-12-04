@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "cassandra.db"
 CURRENT_SCHEMA_VERSION = 1
-CURRENT_MONITORING_SCHEMA_VERSION = 1
+CURRENT_MONITORING_SCHEMA_VERSION = 2
 
 
 class FeedbackType(str, Enum):
@@ -293,99 +293,144 @@ class ExperienceStore:
         if mon_ver >= CURRENT_MONITORING_SCHEMA_VERSION:
             return
 
-        # Non-destructively link feedback_records to request_id and model_id
-        existing_cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(feedback_records)").fetchall()
-        }
-        if "request_id" not in existing_cols:
-            conn.execute("ALTER TABLE feedback_records ADD COLUMN request_id TEXT")
-        if "model_id" not in existing_cols:
-            conn.execute("ALTER TABLE feedback_records ADD COLUMN model_id TEXT")
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_feedback_request_model
-            ON feedback_records (model_id, request_id)
-            """
-        )
-
-        # Model registry table (base + LoRA adapter versions)
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS model_registry (
-                model_id TEXT PRIMARY KEY,
-                display_name TEXT NOT NULL,
-                base_model TEXT NOT NULL,
-                base_model_revision TEXT,
-                adapter_path TEXT,
-                adapter_sha256 TEXT,
-                training_stage TEXT NOT NULL DEFAULT 'base',
-                parent_model_id TEXT,
-                registration_timestamp TEXT NOT NULL,
-                evaluation_report_path TEXT,
-                active_status INTEGER NOT NULL DEFAULT 0
-                    CHECK(active_status IN (0, 1)),
-                notes TEXT NOT NULL DEFAULT ''
+        if mon_ver < 1:
+            # Non-destructively link feedback_records to request_id and model_id
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(feedback_records)").fetchall()
+            }
+            if "request_id" not in existing_cols:
+                conn.execute("ALTER TABLE feedback_records ADD COLUMN request_id TEXT")
+            if "model_id" not in existing_cols:
+                conn.execute("ALTER TABLE feedback_records ADD COLUMN model_id TEXT")
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_feedback_request_model
+                ON feedback_records (model_id, request_id)
+                """
             )
-            """
-        )
 
-        # Metadata-only inference logs (NO raw prompt, response, or journal columns)
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS inference_logs (
-                request_id TEXT PRIMARY KEY,
-                timestamp TEXT NOT NULL,
-                model_id TEXT NOT NULL,
-                adapter_sha256 TEXT,
-                prompt_version TEXT NOT NULL,
-                safety_policy_version TEXT NOT NULL,
-                device TEXT NOT NULL,
-                inference_status TEXT NOT NULL
-                    CHECK(inference_status IN ('success', 'safety_intercepted', 'error', 'cancelled')),
-                latency_ms REAL NOT NULL DEFAULT 0.0,
-                input_tokens INTEGER NOT NULL DEFAULT 0,
-                output_tokens INTEGER NOT NULL DEFAULT 0,
-                tokens_per_second REAL,
-                peak_vram_mb REAL,
-                available_system_ram_mb REAL,
-                error_type TEXT
+            # Model registry table (base + LoRA adapter versions)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS model_registry (
+                    model_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    base_model TEXT NOT NULL,
+                    base_model_revision TEXT,
+                    adapter_path TEXT,
+                    adapter_sha256 TEXT,
+                    training_stage TEXT NOT NULL DEFAULT 'base',
+                    parent_model_id TEXT,
+                    registration_timestamp TEXT NOT NULL,
+                    evaluation_report_path TEXT,
+                    active_status INTEGER NOT NULL DEFAULT 0
+                        CHECK(active_status IN (0, 1)),
+                    notes TEXT NOT NULL DEFAULT ''
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_inference_logs_timestamp
-            ON inference_logs (timestamp)
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_inference_logs_model_ts
-            ON inference_logs (model_id, timestamp)
-            """
-        )
 
-        # Audit trail for model switches and fallback recovery
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS model_switch_events (
-                event_id TEXT PRIMARY KEY,
-                timestamp TEXT NOT NULL,
-                from_model_id TEXT,
-                to_model_id TEXT NOT NULL,
-                status TEXT NOT NULL
-                    CHECK(status IN ('switched', 'fallback', 'failed')),
-                reason TEXT NOT NULL DEFAULT ''
+            # Metadata-only inference logs (NO raw prompt, response, or journal columns)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inference_logs (
+                    request_id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    adapter_sha256 TEXT,
+                    prompt_version TEXT NOT NULL,
+                    safety_policy_version TEXT NOT NULL,
+                    device TEXT NOT NULL,
+                    inference_status TEXT NOT NULL
+                        CHECK(inference_status IN ('success', 'safety_intercepted', 'error', 'cancelled')),
+                    latency_ms REAL NOT NULL DEFAULT 0.0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    tokens_per_second REAL,
+                    peak_vram_mb REAL,
+                    available_system_ram_mb REAL,
+                    error_type TEXT
+                )
+                """
             )
-            """
-        )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_inference_logs_timestamp
+                ON inference_logs (timestamp)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_inference_logs_model_ts
+                ON inference_logs (model_id, timestamp)
+                """
+            )
 
-        conn.execute(
-            "INSERT INTO monitoring_schema_migrations (version, applied_at) VALUES (?, ?)",
-            (CURRENT_MONITORING_SCHEMA_VERSION, utc_now_iso()),
-        )
-        logger.info("Applied non-destructive M4 monitoring SQLite migration v1.")
+            # Audit trail for model switches and fallback recovery
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS model_switch_events (
+                    event_id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    from_model_id TEXT,
+                    to_model_id TEXT NOT NULL,
+                    status TEXT NOT NULL
+                        CHECK(status IN ('switched', 'fallback', 'failed')),
+                    reason TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+
+            conn.execute(
+                "INSERT INTO monitoring_schema_migrations (version, applied_at) VALUES (?, ?)",
+                (1, utc_now_iso()),
+            )
+            logger.info("Applied non-destructive M4 monitoring SQLite migration v1.")
+
+        if mon_ver < 2:
+            # Non-destructive v2 migration: multi-backend runtime metadata (llama.cpp / transformers)
+            reg_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(model_registry)").fetchall()
+            }
+            reg_additions = (
+                ("runtime_backend", "TEXT NOT NULL DEFAULT 'transformers'"),
+                ("quantization", "TEXT"),
+                ("model_path", "TEXT"),
+                ("model_sha256", "TEXT"),
+                ("context_length", "INTEGER"),
+                ("runtime_version", "TEXT"),
+                ("model_status", "TEXT NOT NULL DEFAULT 'stable'"),
+            )
+            for col_name, col_ddl in reg_additions:
+                if col_name not in reg_cols:
+                    conn.execute(
+                        f"ALTER TABLE model_registry ADD COLUMN {col_name} {col_ddl}"
+                    )
+
+            log_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(inference_logs)").fetchall()
+            }
+            log_additions = (
+                ("runtime_backend", "TEXT NOT NULL DEFAULT 'transformers'"),
+                ("runtime_version", "TEXT"),
+                ("model_sha256", "TEXT"),
+            )
+            for col_name, col_ddl in log_additions:
+                if col_name not in log_cols:
+                    conn.execute(
+                        f"ALTER TABLE inference_logs ADD COLUMN {col_name} {col_ddl}"
+                    )
+
+            conn.execute(
+                "INSERT INTO monitoring_schema_migrations (version, applied_at) VALUES (?, ?)",
+                (2, utc_now_iso()),
+            )
+            logger.info(
+                "Applied non-destructive monitoring SQLite migration v2 (multi-backend metadata)."
+            )
 
     @staticmethod
     def _apply_migration_v1(conn: sqlite3.Connection) -> None:

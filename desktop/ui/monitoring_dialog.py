@@ -9,7 +9,7 @@ local metadata-only CSV/JSON monitoring reports.
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -151,6 +151,7 @@ class ModelMonitoringDialog(QDialog):
         registry: ModelRegistry,
         model_loader: ModelLoader,
         *,
+        engine: Optional[Any] = None,
         on_switch_requested: Optional[Callable[[str], None]] = None,
         on_unload_requested: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
@@ -159,6 +160,7 @@ class ModelMonitoringDialog(QDialog):
         self._monitor = monitor
         self._registry = registry
         self._model_loader = model_loader
+        self._engine = engine
         self._on_switch_requested = on_switch_requested
         self._on_unload_requested = on_unload_requested
         self._last_summary: Optional[MonitoringSummary] = None
@@ -401,13 +403,27 @@ class ModelMonitoringDialog(QDialog):
 
     def refresh_dashboard(self) -> None:
         tf = self.current_time_filter()
-        loader_status = self._model_loader.status_summary()
+        loader_status = (
+            self._engine.runtime_status_summary()
+            if self._engine is not None and hasattr(self._engine, "runtime_status_summary")
+            else self._model_loader.status_summary()
+        )
         active_model = self._registry.get_active_model()
 
-        snap = measure_memory_snapshot(
-            torch_module=getattr(self._model_loader, "_injected_torch", None),
-            allow_import=False,
-        )
+        injected_torch = getattr(self._model_loader, "_injected_torch", None)
+        if (
+            injected_torch is None
+            and active_model is not None
+            and active_model.runtime_backend == "llama.cpp"
+        ):
+            from core.backends.llama_cpp_backend import measure_llama_memory_snapshot
+
+            snap = measure_llama_memory_snapshot()
+        else:
+            snap = measure_memory_snapshot(
+                torch_module=injected_torch,
+                allow_import=False,
+            )
         summary = self._monitor.get_dashboard_metrics(
             time_filter=tf,
             active_model=active_model,
@@ -417,24 +433,45 @@ class ModelMonitoringDialog(QDialog):
         )
         self._last_summary = summary
 
-        # 1 & 2. Active model & loader status
+        # 1 & 2. Active model & live backend/server status
         if summary.active_model is not None:
             m = summary.active_model
-            adapter_info = (
-                f"Adapter: {m.adapter_path} (SHA-256: {m.adapter_sha256[:12]}...)"
-                if m.adapter_path and m.adapter_sha256
-                else (
-                    f"Adapter: {m.adapter_path} (file lokal belum tersedia)"
-                    if m.adapter_path
-                    else "Base model tanpa adapter LoRA"
+            backend_name = (m.runtime_backend or "transformers").strip()
+            if backend_name == "llama.cpp":
+                sha_short = (
+                    f"SHA-256: {m.model_sha256[:12]}..."
+                    if m.model_sha256
+                    else "SHA-256: belum dihitung"
                 )
-            )
+                quant_info = m.quantization or "GGUF"
+                ctx_info = f"ctx={m.context_length}" if m.context_length else "ctx=4096"
+                extra_info = f"Runtime: llama.cpp ({quant_info}, {ctx_info}, {sha_short})"
+            elif m.adapter_path and m.adapter_sha256:
+                extra_info = f"Adapter: {m.adapter_path} (SHA-256: {m.adapter_sha256[:12]}...)"
+            elif m.adapter_path:
+                extra_info = f"Adapter: {m.adapter_path} (file lokal belum tersedia)"
+            else:
+                extra_info = f"Runtime: {backend_name} · Base model tanpa adapter LoRA"
             self._active_model_label.setText(
-                f"{m.display_name}  [{m.model_id}]  ·  Stage: {m.training_stage}\n"
-                f"Base: {m.base_model}  ·  {adapter_info}"
+                f"{m.display_name}  [{m.model_id}]  ·  Stage: {m.training_stage} ({m.status})\n"
+                f"Base: {m.base_model}  ·  {extra_info}"
             )
         else:
             self._active_model_label.setText("Belum ada model aktif terdaftar.")
+
+        server_detail = ""
+        srv_info = loader_status.get("server")
+        if isinstance(srv_info, dict):
+            srv_state = "RUNNING" if srv_info.get("running") else "STOPPED"
+            ngl = srv_info.get("offloaded_layers")
+            tot_l = srv_info.get("total_layers")
+            ngl_str = f" · GPU layers {ngl}/{tot_l}" if ngl is not None else ""
+            ver_str = (
+                f" · {srv_info['runtime_version']}"
+                if srv_info.get("runtime_version")
+                else ""
+            )
+            server_detail = f"  ·  llama-server: {srv_state} ({srv_info.get('endpoint', '')}{ngl_str}{ver_str})"
 
         err_suffix = (
             f" · Error terakhir: {summary.loader_last_error}"
@@ -442,7 +479,7 @@ class ModelMonitoringDialog(QDialog):
             else ""
         )
         self._loader_status_label.setText(
-            f"Status loader: {summary.loader_state.upper()}  ·  "
+            f"Status loader: {summary.loader_state.upper()}{server_detail}  ·  "
             f"Privacy mode: {'AKTIF (metadata-only)' if summary.privacy_mode else 'NONAKTIF'}"
             f"{err_suffix}"
         )
@@ -458,9 +495,15 @@ class ModelMonitoringDialog(QDialog):
                 mv, project_root=self._registry.project_root
             )
             marker = "[AKTIF] " if mv.active_status else ""
-            avail_tag = "" if avail else " (adapter belum ada)"
+            backend_tag = f" [{mv.runtime_backend}]" if mv.runtime_backend == "llama.cpp" else ""
+            if avail:
+                avail_tag = ""
+            elif mv.runtime_backend == "llama.cpp":
+                avail_tag = " (GGUF belum ada)"
+            else:
+                avail_tag = " (adapter belum ada)"
             self._model_selector.addItem(
-                f"{marker}{mv.display_name} — {mv.model_id}{avail_tag}",
+                f"{marker}{mv.display_name}{backend_tag} — {mv.model_id}{avail_tag}",
                 mv.model_id,
             )
             self._model_selector.setItemData(
@@ -543,7 +586,9 @@ class ModelMonitoringDialog(QDialog):
                     ),
                 )
                 dev_err = (
-                    f"{rec.device} ({rec.error_type})" if rec.error_type else rec.device
+                    f"{rec.runtime_backend} · {rec.device} ({rec.error_type})"
+                    if rec.error_type
+                    else f"{rec.runtime_backend} · {rec.device}"
                 )
                 self._recent_table.setItem(r_idx, 6, QTableWidgetItem(dev_err))
 

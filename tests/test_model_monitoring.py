@@ -462,7 +462,7 @@ def test_model_registry_registers_multiple_adapters_and_preserves_v1_db(
 
     # Pre-existing v1 feedback row MUST be preserved intact!
     store = ExperienceStore(db_path=db_path)
-    assert store.get_monitoring_schema_version() == 1
+    assert store.get_monitoring_schema_version() >= 2
     legacy = store.get_feedback("fb-legacy-1")
     assert legacy is not None
     assert legacy.user_message == "Pesan lama"

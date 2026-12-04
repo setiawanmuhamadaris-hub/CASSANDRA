@@ -16,6 +16,7 @@ import queue
 import sys
 import threading
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -44,6 +45,7 @@ from continual_learning.memory.memory_policy import MemoryPolicy
 from continual_learning.memory.memory_ranker import MemoryRanker
 from continual_learning.memory.memory_retriever import MemoryRetriever
 from core.adaptive_greeting import AdaptiveGreetingEngine
+from core.backends.llama_cpp_backend import LlamaCppBackend
 from core.inference import (
     InferenceCancelledError,
     InferenceEngine,
@@ -63,6 +65,7 @@ from core.model_loader import (
 )
 from core.model_monitor import ModelMonitor
 from core.model_registry import ModelRegistry, ModelVersion
+from core.tool_orchestrator import ToolDefinition, ToolOrchestrator, ToolPolicy
 from desktop.ui.chat_panel import ChatPanel
 from desktop.ui.feedback_dialog import CorrectionDialog, ExperienceReviewDialog
 from desktop.ui.floating_widget import FloatingWidget, WindowMode
@@ -99,6 +102,33 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enable_thinking": False,
         "local_files_only": False,
         "lazy_load": True,
+    },
+    "llama_cpp": {
+        "binary_path": "tools/llama.cpp/llama-server.exe",
+        "model_path": "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf",
+        "model_alias": "qwen35-2b-q4-k-m",
+        "base_model": "Qwen/Qwen3.5-2B",
+        "quantization": "Q4_K_M",
+        "expected_architecture": "qwen35",
+        "expected_sha256": None,
+        "host": "127.0.0.1",
+        "port": 12345,
+        "n_gpu_layers": 99,
+        "context_length": 4096,
+        "parallel_slots": 1,
+        "jinja": True,
+        "reasoning_mode": "off",
+        "reasoning_format": "deepseek",
+        "spec_type": "none",
+        "cache_ram_mib": 512,
+        "flash_attn": "auto",
+        "no_webui": True,
+        "no_mmproj": True,
+        "startup_timeout_s": 90,
+        "shutdown_timeout_s": 10,
+        "request_timeout_s": 120,
+        "tool_calling_enabled": False,
+        "max_tool_rounds": 3,
     },
     "model_registry": {
         "default_active_model_id": "base-qwen3-0.6b",
@@ -265,6 +295,25 @@ class InferenceWorker(QObject):
         self._min_free_ram_for_extraction_mb = max(0.0, float(min_free_ram_for_extraction_mb))
         self._on_extraction_done = on_extraction_done
 
+    def _engine_is_loaded(self) -> bool:
+        if hasattr(self._engine, "is_model_loaded"):
+            return bool(self._engine.is_model_loaded)
+        return bool(self._engine.model_loader.is_loaded)
+
+    def _engine_active_model_id(self) -> str:
+        if hasattr(self._engine, "active_model_id"):
+            return str(self._engine.active_model_id)
+        return str(
+            getattr(
+                self._engine.model_loader,
+                "active_model_id",
+                self._engine.model_loader.model_id,
+            )
+        )
+
+    def _engine_backend_name(self) -> str:
+        return str(getattr(self._engine, "active_backend_name", "transformers"))
+
     def run_generation(
         self, user_message: str, history: list[dict[str, str]]
     ) -> None:
@@ -272,7 +321,9 @@ class InferenceWorker(QObject):
         if self._cancel_event.is_set():
             return
 
-        was_loaded = self._engine.model_loader.is_loaded
+        was_loaded = self._engine_is_loaded()
+        prev_model_id = self._engine_active_model_id()
+        prev_backend = self._engine_backend_name()
         try:
             result = self._engine.generate_reply(
                 user_message=user_message,
@@ -283,15 +334,20 @@ class InferenceWorker(QObject):
             if self._cancel_event.is_set():
                 return
 
-            if not was_loaded and self._engine.model_loader.is_loaded:
-                active_id = getattr(
-                    self._engine.model_loader,
-                    "active_model_id",
-                    self._engine.model_loader.model_id,
+            now_loaded = self._engine_is_loaded()
+            now_model_id = self._engine_active_model_id()
+            now_backend = self._engine_backend_name()
+            if now_loaded and (
+                not was_loaded
+                or now_model_id != prev_model_id
+                or now_backend != prev_backend
+            ):
+                backend_label = (
+                    "llama.cpp" if now_backend == "llama.cpp" else "CUDA"
                 )
                 self.model_state_changed.emit(
                     True,
-                    f"Siap · {active_id} aktif (CUDA)",
+                    f"Siap · {now_model_id} aktif ({backend_label})",
                 )
             self.generation_finished.emit(result)
 
@@ -313,29 +369,33 @@ class InferenceWorker(QObject):
             )
 
     def run_preload(self) -> None:
-        """Explicitly pre-load the local model off the GUI thread."""
+        """Explicitly pre-load the active local model off the GUI thread."""
         if self._cancel_event.is_set():
             return
         try:
-            active_id = getattr(
-                self._engine.model_loader,
-                "active_model_id",
-                self._engine.model_loader.model_id,
-            )
-            self._emit_status(f"Memuat model lokal {active_id}...")
-            self._engine.model_loader.load()
+            active_id = self._engine_active_model_id()
+            backend = self._engine_backend_name()
+            self._emit_status(f"Memuat model lokal {active_id} ({backend})...")
+            if hasattr(self._engine, "load_active_model"):
+                self._engine.load_active_model()
+            else:
+                self._engine.model_loader.load()
             if self._cancel_event.is_set():
                 return
-            detail = f"Siap · {active_id} aktif (CUDA)"
+            backend_label = "llama.cpp" if backend == "llama.cpp" else "CUDA"
+            detail = f"Siap · {active_id} aktif ({backend_label})"
             self.model_state_changed.emit(True, detail)
             self.preload_finished.emit(True, detail)
         except Exception as exc:
             self.preload_finished.emit(False, str(exc))
 
     def run_unload(self) -> None:
-        """Explicitly unload the local model and free GPU VRAM."""
+        """Explicitly unload the active local model / stop llama-server and free VRAM."""
         try:
-            self._engine.model_loader.unload()
+            if hasattr(self._engine, "unload_active_model"):
+                self._engine.unload_active_model()
+            else:
+                self._engine.model_loader.unload()
         finally:
             self.model_state_changed.emit(False, "Siap · Model dilepas (lazy)")
             self.unload_finished.emit()
@@ -351,21 +411,33 @@ class InferenceWorker(QObject):
         if not isinstance(target_version, ModelVersion):
             return
         fb = fallback_version if isinstance(fallback_version, ModelVersion) else None
-        self._emit_status(f"Melepas model lama & memuat {target_version.model_id}...")
-        result = self._engine.model_loader.switch_model(
-            target_model_id=target_version.model_id,
-            target_base_model=target_version.base_model,
-            target_adapter_path=target_version.adapter_path,
-            target_adapter_sha256=target_version.adapter_sha256,
-            fallback_model_id=fb.model_id if fb else None,
-            fallback_base_model=fb.base_model if fb else None,
-            fallback_adapter_path=fb.adapter_path if fb else None,
-            fallback_adapter_sha256=fb.adapter_sha256 if fb else None,
-            load_now=True,
+        self._emit_status(
+            f"Melepas model lama & memuat {target_version.model_id} ({target_version.runtime_backend})..."
+        )
+        if hasattr(self._engine, "switch_model"):
+            result = self._engine.switch_model(
+                target_version=target_version,
+                fallback_version=fb,
+                load_now=True,
+            )
+        else:
+            result = self._engine.model_loader.switch_model(
+                target_model_id=target_version.model_id,
+                target_base_model=target_version.base_model,
+                target_adapter_path=target_version.adapter_path,
+                target_adapter_sha256=target_version.adapter_sha256,
+                fallback_model_id=fb.model_id if fb else None,
+                fallback_base_model=fb.base_model if fb else None,
+                fallback_adapter_path=fb.adapter_path if fb else None,
+                fallback_adapter_sha256=fb.adapter_sha256 if fb else None,
+                load_now=True,
+            )
+        backend_label = (
+            "llama.cpp" if self._engine_backend_name() == "llama.cpp" else "CUDA"
         )
         if result.loaded_now:
             self.model_state_changed.emit(
-                True, f"Siap · {result.active_model_id} aktif (CUDA)"
+                True, f"Siap · {result.active_model_id} aktif ({backend_label})"
             )
         else:
             self.model_state_changed.emit(
@@ -593,7 +665,15 @@ class ChatSessionController(QObject):
         self._busy = True
         self._cancel_event.clear()
         self._chat_panel.set_error(None)
-        self._chat_panel.set_loading(True, "Memuat model lokal Qwen3-0.6B...")
+        active_id = getattr(
+            self._engine,
+            "active_model_id",
+            getattr(self._engine.model_loader, "active_model_id", self._engine.model_loader.model_id),
+        )
+        self._chat_panel.set_loading(
+            True,
+            f"Memuat model lokal {active_id}...",
+        )
         self._task_queue.put(("preload",))
 
     def request_unload(self) -> None:
@@ -662,8 +742,13 @@ class ChatSessionController(QObject):
             if getattr(result, "resolution_source", "model") == "personal_memory":
                 meta = f"Memori pribadi lokal · {result.model_id}"
             elif result.used_model:
+                backend_tag = (
+                    f" ({result.runtime_backend})"
+                    if getattr(result, "runtime_backend", "transformers") == "llama.cpp"
+                    else ""
+                )
                 meta = (
-                    f"{result.model_id} · {result.latency_ms / 1000.0:.2f} dtk · "
+                    f"{result.model_id}{backend_tag} · {result.latency_ms / 1000.0:.2f} dtk · "
                     f"{result.generated_tokens} token"
                 )
             else:
@@ -772,9 +857,12 @@ class ChatSessionController(QObject):
 
         if unload_model:
             try:
-                self._engine.model_loader.unload()
+                if hasattr(self._engine, "unload_active_model"):
+                    self._engine.unload_active_model()
+                else:
+                    self._engine.model_loader.unload()
             except Exception as exc:
-                logger.warning("Error unloading model on shutdown: %s", exc)
+                logger.warning("Error unloading active model/server on shutdown: %s", exc)
 
 
 class FeedbackUIController(QObject):
@@ -932,6 +1020,7 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
         **DEFAULT_CONFIG,
         "window": dict(DEFAULT_CONFIG["window"]),
         "model": dict(DEFAULT_CONFIG["model"]),
+        "llama_cpp": dict(DEFAULT_CONFIG["llama_cpp"]),
         "model_registry": dict(DEFAULT_CONFIG["model_registry"]),
         "monitoring": dict(DEFAULT_CONFIG["monitoring"]),
         "memory": dict(DEFAULT_CONFIG["memory"]),
@@ -950,6 +1039,7 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
             nested_keys = (
                 "window",
                 "model",
+                "llama_cpp",
                 "model_registry",
                 "monitoring",
                 "memory",
@@ -1032,7 +1122,7 @@ def create_tray_icon(
 
     if controller is not None:
         menu.addSeparator()
-        preload_action = QAction("Muat Model Lokal (Qwen3-0.6B)", menu)
+        preload_action = QAction("Muat Model Lokal Aktif", menu)
         preload_action.triggered.connect(controller.request_preload)
         menu.addAction(preload_action)
 
@@ -1205,21 +1295,66 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # Lazy local inference controller bound to active registered model (no eager GPU load)
     model_loader = get_shared_model_loader(config)
+    llama_backend = LlamaCppBackend.from_app_config(config, project_root=PROJECT_ROOT)
     active_model = model_registry.get_active_model()
-    if active_model is not None:
-        model_loader.configure_version(
-            registry_model_id=active_model.model_id,
-            base_model=active_model.base_model,
-            adapter_path=active_model.adapter_path,
-            adapter_sha256=active_model.adapter_sha256,
-        )
+    fallback_model = model_registry.get_fallback_model(config)
+
+    # Safe read-only local tool orchestrator (policy-gated, bounded <= 3 rounds)
+    lc_cfg = config.get("llama_cpp", {})
+    default_tools = [
+        ToolDefinition(
+            name="get_local_datetime",
+            description="Mengambil tanggal, hari, dan waktu lokal saat ini di komputer pengguna.",
+            parameters_schema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+            handler=lambda _args: {
+                "local_iso": datetime.now().isoformat(timespec="seconds"),
+                "date": datetime.now().strftime("%Y-%m-%d"),
+                "time": datetime.now().strftime("%H:%M"),
+            },
+            read_only=True,
+        ),
+    ]
+    tool_orchestrator = ToolOrchestrator(
+        tools=default_tools,
+        policy=ToolPolicy(
+            allowed_tool_names=("get_local_datetime",),
+            max_rounds=int(lc_cfg.get("max_tool_rounds", 3)),
+            allow_parallel_tool_calls=False,
+        ),
+    )
 
     engine = InferenceEngine.from_config(
         model_loader=model_loader,
         config=config,
         monitor=model_monitor,
         memory_retriever=memory_retriever,
+        llama_backend=llama_backend,
+        registry=model_registry,
+        fallback_version=fallback_model,
+        tool_orchestrator=tool_orchestrator,
     )
+    if active_model is not None:
+        try:
+            engine.configure_active_version(active_model)
+        except Exception as exc:
+            logger.warning(
+                "Could not configure active model '%s' (%s); keeping fallback.",
+                active_model.model_id,
+                exc,
+            )
+            if fallback_model is not None:
+                engine.configure_active_version(fallback_model)
+        widget.chat_panel.set_model_loaded(
+            False,
+            detail=(
+                f"Siap · {engine.active_model_id} "
+                f"({engine.active_backend_name}, belum dimuat)"
+            ),
+        )
     controller = ChatSessionController(
         chat_panel=widget.chat_panel,
         engine=engine,
@@ -1253,6 +1388,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             monitor=model_monitor,
             registry=model_registry,
             model_loader=model_loader,
+            engine=engine,
             on_switch_requested=controller.request_switch_model,
             on_unload_requested=controller.request_unload,
             parent=widget,
@@ -1309,7 +1445,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     smoke_exit_code = [0]
 
     def _shutdown() -> None:
-        should_unload = model_loader.is_loaded
+        should_unload = (
+            engine.is_model_loaded
+            or model_loader.is_loaded
+            or llama_backend.server_manager.is_process_alive
+        )
         controller.shutdown(timeout_ms=8000, unload_model=should_unload)
         if should_unload:
             reset_shared_model_loader()
