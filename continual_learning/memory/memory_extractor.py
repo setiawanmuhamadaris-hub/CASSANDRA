@@ -215,6 +215,14 @@ _EDUCATION_MAJOR_INSTITUTION_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _EDUCATION_INSTITUTION_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "sekarang aku sudah pindah kampus ke UGM", "aku pindah kuliah ke ITB"
+    re.compile(
+        r"\b(?:aku|saya)\s+(?:sudah|udah|baru\s+saja|baru)?\s*pindah\s+"
+        r"(?:kampus|kuliah|universitas|univ|studi)\s+ke\s+"
+        r"([A-Za-z0-9][A-Za-z0-9\s.\-&']{1,60}?)"
+        r"(?=$|[,!?.;]|\s+(?:bukan|dan|serta|karena|untuk|sekarang)\b)",
+        re.IGNORECASE,
+    ),
     # "aku kuliah di UDINUS", "aku kuliah di UDINUS dan mengambil program studi ..."
     re.compile(
         r"\b(?:aku|saya)\s+(?:kuliah|studi)\s+di\s+"

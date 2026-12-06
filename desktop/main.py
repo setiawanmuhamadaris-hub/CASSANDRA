@@ -175,6 +175,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "top_k": 20,
         "repetition_penalty": 1.08,
     },
+    "conversation": {
+        "adaptive_depth_enabled": True,
+        "deep_max_new_tokens": 448,
+    },
     "paths": {
         "data_dir": "data",
         "journal_dir": "data/journal",
@@ -1029,6 +1033,7 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
         "adaptive_greeting": dict(DEFAULT_CONFIG["adaptive_greeting"]),
         "hybrid_rag": dict(DEFAULT_CONFIG["hybrid_rag"]),
         "inference": dict(DEFAULT_CONFIG["inference"]),
+        "conversation": dict(DEFAULT_CONFIG["conversation"]),
         "paths": dict(DEFAULT_CONFIG["paths"]),
     }
     if not path.exists():
@@ -1048,6 +1053,7 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
                 "adaptive_greeting",
                 "hybrid_rag",
                 "inference",
+                "conversation",
                 "paths",
             )
             merged.update({k: v for k, v in raw.items() if k not in nested_keys})

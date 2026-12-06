@@ -111,6 +111,10 @@
     "top_k": 20,
     "repetition_penalty": 1.08
   },
+  "conversation": {
+    "adaptive_depth_enabled": true,
+    "deep_max_new_tokens": 448
+  },
   "paths": {
     "data_dir": "data",
     "journal_dir": "data/journal",

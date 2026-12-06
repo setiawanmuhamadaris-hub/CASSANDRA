@@ -42,6 +42,14 @@ from core.model_registry import (
     ModelVersion,
     validate_adapter_compatibility,
 )
+from core.conversation_depth import (
+    ConversationDepthController,
+    ConversationStrategy,
+)
+from core.conversation_policy import (
+    enforce_question_budget,
+    sanitize_first_meeting_claims,
+)
 from core.prompt_manager import PROMPT_VERSION, PromptManager
 from core.safety import SAFETY_POLICY_VERSION, RiskLevel, SafetyAction, SafetyGuard
 from core.tool_orchestrator import ToolOrchestrator
@@ -119,6 +127,10 @@ class InferenceResult:
     model_sha256: Optional[str] = None
     tool_rounds: int = 0
     tool_names_executed: tuple[str, ...] = ()
+    conversation_level: Optional[str] = None
+    response_length_mode: Optional[str] = None
+    interaction_style: Optional[str] = None
+    question_strategy: Optional[str] = None
 
 
 class InferenceEngine:
@@ -149,6 +161,8 @@ class InferenceEngine:
         tool_calling_enabled: bool = False,
         presence_penalty: float = 0.0,
         enable_thinking: bool = False,
+        conversation_controller: Optional[ConversationDepthController] = None,
+        deep_max_new_tokens: int = 448,
     ) -> None:
         self._loader = model_loader
         self._transformers_backend = TransformersBackend(model_loader)
@@ -181,6 +195,13 @@ class InferenceEngine:
         else:
             self._fact_resolver = None
         self._max_new_tokens = max(16, int(max_new_tokens))
+        self._conversation_controller = (
+            conversation_controller
+            or ConversationDepthController(
+                default_max_new_tokens=self._max_new_tokens,
+                deep_max_new_tokens=max(self._max_new_tokens, int(deep_max_new_tokens)),
+            )
+        )
         self._temperature = float(temperature)
         self._top_p = float(top_p)
         self._top_k = int(top_k)
@@ -211,6 +232,7 @@ class InferenceEngine:
         mem_cfg = cfg.get("memory", {})
         lc_cfg = cfg.get("llama_cpp", {})
         model_cfg = cfg.get("model", {})
+        conv_cfg = cfg.get("conversation", {}) if isinstance(cfg.get("conversation"), dict) else {}
         resolved_backend = (
             active_backend_name
             if active_backend_name is not None
@@ -248,6 +270,7 @@ class InferenceEngine:
             tool_calling_enabled=bool(lc_cfg.get("tool_calling_enabled", False)),
             presence_penalty=float(inf_cfg.get("presence_penalty", 0.0)),
             enable_thinking=bool(model_cfg.get("enable_thinking", False)),
+            deep_max_new_tokens=int(conv_cfg.get("deep_max_new_tokens", 448)),
         )
 
     @property
@@ -591,6 +614,46 @@ class InferenceEngine:
     def max_new_tokens(self) -> int:
         return self._max_new_tokens
 
+    @property
+    def conversation_controller(self) -> ConversationDepthController:
+        return self._conversation_controller
+
+    def _read_user_preferences_and_familiarity(self) -> tuple[dict[str, str], bool]:
+        """Read active preference memories & prior familiarity flag safely (read-only)."""
+        prefs: dict[str, str] = {}
+        has_known_history = False
+        if self._memory_retriever is None or not hasattr(self._memory_retriever, "manager"):
+            return prefs, has_known_history
+        try:
+            mgr = self._memory_retriever.manager
+            active_items = mgr.list_memories(status="active", include_expired_sweep=False, limit=50)
+            has_known_history = bool(active_items)
+            for item in active_items:
+                if getattr(item, "category", "") == "preference":
+                    key = str(getattr(item, "memory_key", "") or "").strip().lower()
+                    val = str(getattr(item, "memory_value", "") or "").strip()
+                    if key and val:
+                        prefs[key] = val
+        except Exception as exc:
+            logger.debug("Could not read user conversation preferences safely: %s", exc)
+        return prefs, has_known_history
+
+    def _decide_conversation_strategy(
+        self,
+        cleaned_message: str,
+        *,
+        history: Optional[Sequence[dict[str, str]]],
+        retrieved_memories: Optional[Sequence[Any]] = None,
+    ) -> ConversationStrategy:
+        user_prefs, has_known = self._read_user_preferences_and_familiarity()
+        return self._conversation_controller.decide(
+            cleaned_message,
+            history=history,
+            user_preferences=user_prefs,
+            has_known_user_history=has_known,
+            retrieved_memories=retrieved_memories,
+        )
+
     def generate_reply(
         self,
         user_message: str,
@@ -836,10 +899,11 @@ class InferenceEngine:
             if status_callback is not None:
                 status_callback("CASSANDRA sedang menyusun respons...")
 
-            # 3. Retrieve relevant bounded personal memories locally (fail-safe)
+            # 3. Determine adaptive conversation strategy (M5.1) & retrieve relevant personal memories
+            strategy = self._decide_conversation_strategy(cleaned_message, history=history)
             memory_context_block: Optional[str] = None
             retrieved_memory_ids: tuple[str, ...] = ()
-            if self._memory_retriever is not None:
+            if self._memory_retriever is not None and strategy.memory_relevance_allowed:
                 try:
                     retrieval = self._memory_retriever.retrieve(
                         cleaned_message,
@@ -857,7 +921,7 @@ class InferenceEngine:
                         exc,
                     )
 
-            # 4. Build bounded Qwen3 non-thinking Indonesian prompt
+            # 4. Build bounded Qwen3.5 non-thinking Indonesian prompt with ACI strategy
             built = self._prompt_manager.build_prompt(
                 user_message=cleaned_message,
                 history=history,
@@ -865,13 +929,14 @@ class InferenceEngine:
                 extra_safety_note=assessment.extra_system_instruction,
                 memory_context=memory_context_block,
                 max_memory_tokens=self._max_memory_context_tokens,
+                conversation_guidance=strategy.instruction_block,
             )
 
             torch_module = self._loader._get_torch()
             effective_max_new = (
                 max(16, int(max_new_tokens))
                 if max_new_tokens is not None
-                else self._max_new_tokens
+                else strategy.max_new_tokens
             )
             prompt_token_count = 0
 
@@ -986,8 +1051,14 @@ class InferenceEngine:
                     new_tokens,
                     skip_special_tokens=True,
                 )
-                cleaned_reply = PromptManager.strip_markdown_markers(
-                    PromptManager.strip_residual_think_tags(str(raw_text))
+                cleaned_reply = enforce_question_budget(
+                    sanitize_first_meeting_claims(
+                        PromptManager.strip_markdown_markers(
+                            PromptManager.strip_residual_think_tags(str(raw_text))
+                        ),
+                        is_first_meeting=strategy.is_first_meeting,
+                    ),
+                    max_questions=strategy.max_questions,
                 )
 
                 # Guard against small-LLM in-context verbatim echoing of the prior assistant turn
@@ -1108,6 +1179,10 @@ class InferenceEngine:
                     runtime_backend="transformers",
                     runtime_version=self._transformers_backend.runtime_version,
                     model_sha256=None,
+                    conversation_level=strategy.conversation_level.value,
+                    response_length_mode=strategy.response_length.value,
+                    interaction_style=strategy.interaction_style.value,
+                    question_strategy=strategy.question_strategy.value,
                 )
 
             except Exception as exc:
@@ -1260,10 +1335,11 @@ class InferenceEngine:
         if status_callback is not None:
             status_callback("CASSANDRA sedang menyusun respons...")
 
-        # Retrieve relevant bounded personal memories locally (no HF tokenizer needed)
+        # Determine adaptive conversation strategy (M5.1) & retrieve relevant personal memories
+        strategy = self._decide_conversation_strategy(cleaned_message, history=history)
         memory_context_block: Optional[str] = None
         retrieved_memory_ids: tuple[str, ...] = ()
-        if self._memory_retriever is not None:
+        if self._memory_retriever is not None and strategy.memory_relevance_allowed:
             try:
                 retrieval = self._memory_retriever.retrieve(
                     cleaned_message,
@@ -1281,7 +1357,7 @@ class InferenceEngine:
                     exc,
                 )
 
-        # Build bounded OpenAI-style messages reusing PromptManager & fixed safety separation
+        # Build bounded OpenAI-style messages reusing PromptManager, ACI strategy & fixed safety
         tools_active = bool(
             self._tool_calling_enabled
             and self._tool_orchestrator is not None
@@ -1304,6 +1380,7 @@ class InferenceEngine:
             extra_safety_note=extra_note,
             memory_context=memory_context_block,
             max_memory_tokens=self._max_memory_context_tokens,
+            conversation_guidance=strategy.instruction_block,
         )
 
         # Enforce critical low-memory guard before calling llama-server
@@ -1350,12 +1427,13 @@ class InferenceEngine:
         effective_max_new = (
             max(16, int(max_new_tokens))
             if max_new_tokens is not None
-            else self._max_new_tokens
+            else strategy.max_new_tokens
         )
+        effective_temp = min(self._temperature, strategy.temperature_cap)
         req = BackendGenerateRequest(
             messages=built.messages,
             max_new_tokens=effective_max_new,
-            temperature=self._temperature,
+            temperature=effective_temp,
             top_p=self._top_p,
             top_k=self._top_k,
             repetition_penalty=self._repetition_penalty,
@@ -1383,8 +1461,14 @@ class InferenceEngine:
             else:
                 resp = llama.generate(req)
 
-            cleaned_reply = PromptManager.strip_markdown_markers(
-                PromptManager.strip_residual_think_tags(resp.content)
+            cleaned_reply = enforce_question_budget(
+                sanitize_first_meeting_claims(
+                    PromptManager.strip_markdown_markers(
+                        PromptManager.strip_residual_think_tags(resp.content)
+                    ),
+                    is_first_meeting=strategy.is_first_meeting,
+                ),
+                max_questions=strategy.max_questions,
             )
 
             # Guard against verbatim echo of the immediately preceding assistant turn
@@ -1400,6 +1484,7 @@ class InferenceEngine:
                     extra_safety_note=assessment.extra_system_instruction,
                     memory_context=memory_context_block,
                     max_memory_tokens=self._max_memory_context_tokens,
+                    conversation_guidance=strategy.instruction_block,
                 )
                 retry_req = BackendGenerateRequest(
                     messages=retry_built.messages,
@@ -1415,8 +1500,14 @@ class InferenceEngine:
                     thinking_disabled=not self._enable_thinking,
                 )
                 retry_resp = llama.generate(retry_req)
-                retry_text = PromptManager.strip_markdown_markers(
-                    PromptManager.strip_residual_think_tags(retry_resp.content)
+                retry_text = enforce_question_budget(
+                    sanitize_first_meeting_claims(
+                        PromptManager.strip_markdown_markers(
+                            PromptManager.strip_residual_think_tags(retry_resp.content)
+                        ),
+                        is_first_meeting=strategy.is_first_meeting,
+                    ),
+                    max_questions=strategy.max_questions,
                 )
                 if retry_text:
                     cleaned_reply = retry_text
@@ -1427,9 +1518,11 @@ class InferenceEngine:
             )
 
             logger.info(
-                "Local llama.cpp inference done | req=%s model=%s prompt_tok=%d gen_tok=%d tools=%d mem_hits=%d latency=%.1f ms tps=%s vram=%.1f MiB safety_post_ok=%s",
+                "Local llama.cpp inference done | req=%s model=%s level=%s len=%s prompt_tok=%d gen_tok=%d tools=%d mem_hits=%d latency=%.1f ms tps=%s vram=%.1f MiB safety_post_ok=%s",
                 request_id[:8],
                 active_model_id,
+                strategy.conversation_level.value,
+                strategy.response_length.value,
                 resp.prompt_tokens,
                 resp.generated_tokens,
                 tool_rounds,
@@ -1477,6 +1570,10 @@ class InferenceEngine:
                 model_sha256=resp.model_sha256,
                 tool_rounds=tool_rounds,
                 tool_names_executed=tool_names_executed,
+                conversation_level=strategy.conversation_level.value,
+                response_length_mode=strategy.response_length.value,
+                interaction_style=strategy.interaction_style.value,
+                question_strategy=strategy.question_strategy.value,
             )
         except BackendCancelledError as exc:
             err_elapsed = (time.perf_counter() - start_ts) * 1000.0
