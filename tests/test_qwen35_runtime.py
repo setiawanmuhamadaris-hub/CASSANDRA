@@ -1110,3 +1110,160 @@ def test_non_destructive_monitoring_v2_migration_preserves_v1_data(tmp_path: Pat
     assert len(logs) == 1
     assert logs[0].request_id == "legacy-req-1"
     assert logs[0].runtime_backend == "transformers"
+
+
+def test_app_config_has_only_qwen35_as_sole_primary_model_and_no_fallback() -> None:
+    import sys
+    from PySide6.QtWidgets import QApplication
+    from desktop.main import load_app_config
+    from desktop.ui.chat_panel import ChatPanel
+
+    _app = QApplication.instance() or QApplication(sys.argv[:1])
+    cfg = load_app_config()
+    reg_cfg = cfg["model_registry"]
+    registered = reg_cfg["registered_models"]
+
+    assert reg_cfg["default_active_model_id"] == "qwen35-2b-q4-k-m"
+    assert reg_cfg["fallback_model_id"] is None
+    assert len(registered) == 1
+    assert registered[0]["model_id"] == "qwen35-2b-q4-k-m"
+    assert registered[0]["runtime_backend"] == "llama.cpp"
+    assert registered[0]["status"] == "stable"
+
+    cfg_text = json.dumps(cfg).lower()
+    for legacy_token in (
+        "qwen3-0.6b",
+        "m1-bootstrap-lora",
+        "m2a-naive-lora",
+        "m2b-replay-lora",
+        "hf_cache_dir",
+    ):
+        assert legacy_token not in cfg_text
+
+    panel = ChatPanel()
+    assert "Qwen3.5-2B" in panel._footer_meta.text()
+    assert "0.6B" not in panel._footer_meta.text()
+    panel.set_model_loaded(True)
+    assert "Qwen3.5-2B" in panel._footer_meta.text()
+    assert "0.6B" not in panel._footer_meta.text()
+    panel.set_model_loaded(False)
+    assert "Qwen3.5-2B" in panel._footer_meta.text()
+    assert "0.6B" not in panel._footer_meta.text()
+    panel.close()
+
+
+def test_registry_prune_unlisted_removes_legacy_models_and_preserves_personal_data(
+    tmp_path: Path,
+) -> None:
+    from continual_learning.experience_store import ExperienceStore
+    from continual_learning.feedback_collector import FeedbackCollector
+    from continual_learning.memory.memory_manager import MemoryCandidate, MemoryManager
+    from continual_learning.memory.memory_policy import MemoryPolicy
+    from desktop.main import load_app_config
+
+    db_path = tmp_path / "migration_cleanup.db"
+    store = ExperienceStore(db_path=db_path)
+    collector = FeedbackCollector(store=store)
+    registry = ModelRegistry(db_path=db_path, project_root=tmp_path)
+    monitor = ModelMonitor(db_path=db_path, registry=registry)
+    mem_mgr = MemoryManager(db_path=db_path, policy=MemoryPolicy(min_confidence=0.65))
+
+    # Seed personal memory, explicit feedback, historical inference log, and legacy models
+    mem_mgr.save_candidate(
+        MemoryCandidate(
+            category="profile",
+            memory_key="profile.name",
+            memory_value="Aris",
+            confidence=0.95,
+            source_utterance="Kenalin aku Aris",
+        )
+    )
+    collector.record_helpful(
+        user_message="Aku lelah hari ini",
+        assistant_response="Terima kasih sudah bercerita.",
+        model_id="base-qwen3-0.6b",
+    )
+    monitor.log_inference(
+        model_id="base-qwen3-0.6b",
+        device="cuda:0",
+        inference_status="success",
+        latency_ms=350.0,
+        input_tokens=30,
+        output_tokens=20,
+        runtime_backend="transformers",
+    )
+    for legacy_id in (
+        "base-qwen3-0.6b",
+        "m1-bootstrap-lora",
+        "m2a-naive-lora",
+        "m2b-replay-lora",
+    ):
+        registry.register_model(
+            model_id=legacy_id,
+            display_name=legacy_id,
+            base_model="Qwen/Qwen3-0.6B",
+            runtime_backend="transformers",
+            set_active=(legacy_id == "base-qwen3-0.6b"),
+        )
+
+    cfg = load_app_config()
+    models = registry.sync_from_config(cfg, prune_unlisted=True)
+    assert [m.model_id for m in models] == ["qwen35-2b-q4-k-m"]
+    active = registry.get_active_model()
+    assert active is not None and active.model_id == "qwen35-2b-q4-k-m"
+    assert registry.get_fallback_model(cfg) is None
+
+    # All personal memories, explicit feedback, and historical logs MUST remain intact
+    memories = mem_mgr.list_memories()
+    assert len(memories) == 1 and memories[0].memory_value == "Aris"
+    assert len(store.list_feedback()) == 1
+    assert len(monitor.list_inference_logs()) == 1
+
+
+def test_single_model_llama_cpp_switch_failure_does_not_fallback_to_transformers(
+    tmp_path: Path,
+) -> None:
+    mgr = LlamaServerManager(
+        LlamaServerConfig(
+            binary_path=str(tmp_path / "missing-llama-server.exe"),
+            model_path=str(tmp_path / "missing.gguf"),
+        ),
+        project_root=tmp_path,
+        port_probe=lambda _h, _p: False,
+    )
+    llama = LlamaCppBackend(
+        server_manager=mgr,
+        model_path=str(tmp_path / "missing.gguf"),
+        memory_probe=_healthy_snapshot,
+    )
+    loader = ModelLoader(hf_cache_dir=str(tmp_path / "hf"), torch_module=_FakeTorch())
+    engine = InferenceEngine(
+        model_loader=loader,
+        llama_backend=llama,
+        active_backend_name="llama.cpp",
+        fallback_version=None,
+    )
+    target = ModelVersion(
+        model_id="qwen35-2b-q4-k-m",
+        display_name="Qwen3.5-2B Q4_K_M",
+        base_model="Qwen/Qwen3.5-2B",
+        base_model_revision=None,
+        adapter_path=None,
+        adapter_sha256=None,
+        training_stage="base",
+        parent_model_id=None,
+        registration_timestamp="2026-12-06T00:00:00Z",
+        evaluation_report_path=None,
+        active_status=True,
+        notes="",
+        runtime_backend="llama.cpp",
+        quantization="Q4_K_M",
+        model_path=str(tmp_path / "missing.gguf"),
+    )
+
+    sw = engine.switch_model(target_version=target, fallback_version=None, load_now=True)
+    assert sw.success is False
+    assert sw.fell_back is False
+    assert sw.loaded_now is False
+    assert engine.active_backend_name == "llama.cpp"
+    assert sw.active_model_id == "qwen35-2b-q4-k-m"

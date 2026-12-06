@@ -97,10 +97,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "opacity": 0.98,
     },
     "model": {
-        "model_id": "Qwen/Qwen3-0.6B",
-        "dtype": "float16",
+        "model_id": "qwen35-2b-q4-k-m",
+        "base_model": "Qwen/Qwen3.5-2B",
+        "runtime_backend": "llama.cpp",
+        "quantization": "Q4_K_M",
+        "model_path": "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf",
         "enable_thinking": False,
-        "local_files_only": False,
         "lazy_load": True,
     },
     "llama_cpp": {
@@ -110,7 +112,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "base_model": "Qwen/Qwen3.5-2B",
         "quantization": "Q4_K_M",
         "expected_architecture": "qwen35",
-        "expected_sha256": None,
+        "expected_sha256": "9a3d0aa6c920f096441139b6a254542da855223fdad06855ea00c6c087fd713d",
         "host": "127.0.0.1",
         "port": 12345,
         "n_gpu_layers": 99,
@@ -124,6 +126,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "flash_attn": "auto",
         "no_webui": True,
         "no_mmproj": True,
+        "log_verbosity": 4,
         "startup_timeout_s": 90,
         "shutdown_timeout_s": 10,
         "request_timeout_s": 120,
@@ -131,8 +134,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_tool_rounds": 3,
     },
     "model_registry": {
-        "default_active_model_id": "base-qwen3-0.6b",
-        "fallback_model_id": "base-qwen3-0.6b",
+        "default_active_model_id": "qwen35-2b-q4-k-m",
+        "fallback_model_id": None,
         "min_free_ram_mb": 512,
         "min_free_vram_mb": 1600,
         "registered_models": [],
@@ -177,10 +180,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "journal_dir": "data/journal",
         "feedback_dir": "data/feedback",
         "evaluations_dir": "data/evaluations",
+        "monitoring_dir": "data/monitoring",
         "models_dir": "models",
-        "base_model_dir": "models/base",
-        "adapters_dir": "models/adapters",
-        "hf_cache_dir": r"D:\Experiment Area\cache\huggingface",
+        "gguf_dir": "models/gguf/qwen35-2b",
     },
 }
 
@@ -312,7 +314,7 @@ class InferenceWorker(QObject):
         )
 
     def _engine_backend_name(self) -> str:
-        return str(getattr(self._engine, "active_backend_name", "transformers"))
+        return str(getattr(self._engine, "active_backend_name", "llama.cpp"))
 
     def run_generation(
         self, user_message: str, history: list[dict[str, str]]
@@ -1208,6 +1210,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--db-path",
+        type=str,
+        default="",
+        help=(
+            "Optional custom SQLite database path (defaults to data/cassandra.db; "
+            "useful for isolated smoke tests without touching personal data)."
+        ),
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable debug logging.",
@@ -1245,11 +1256,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             config.get("paths", {}).get("monitoring_dir", "data/monitoring"),
         )
     )
-    db_path = data_dir / "cassandra.db"
+    db_path = (
+        Path(args.db_path.strip())
+        if args.db_path and args.db_path.strip()
+        else (data_dir / "cassandra.db")
+    )
 
     experience_store = ExperienceStore(db_path=db_path)
     model_registry = ModelRegistry(db_path=db_path, project_root=PROJECT_ROOT)
-    model_registry.sync_from_config(config)
+    model_registry.sync_from_config(config, prune_unlisted=True)
     model_monitor = ModelMonitor(
         db_path=db_path,
         privacy_mode=bool(config.get("monitoring", {}).get("privacy_mode", True)),
@@ -1460,10 +1475,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     widget.close_requested.connect(_shutdown)
     widget.show()
     logger.info(
-        "CASSANDRA launched (mode=%s, always_on_top=%s, model_loaded=%s).",
+        "CASSANDRA launched (mode=%s, always_on_top=%s, active_model=%s, backend=%s, model_loaded=%s).",
         widget.mode.value,
         widget.is_always_on_top,
-        model_loader.is_loaded,
+        engine.active_model_id,
+        engine.active_backend_name,
+        engine.is_model_loaded,
     )
 
     if args.smoke_prompt.strip():

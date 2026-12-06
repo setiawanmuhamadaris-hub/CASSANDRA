@@ -222,7 +222,7 @@ class ModelMonitoringDialog(QDialog):
         mc_layout.setContentsMargins(12, 10, 12, 10)
         mc_layout.setSpacing(7)
 
-        mc_title = QLabel("Model Aktif & Penggantian Model (Single-Model VRAM Guard)", model_card)
+        mc_title = QLabel("Model Aktif & Runtime Lokal (Single-Model VRAM Guard)", model_card)
         mc_title.setObjectName("sectionTitle")
         mc_layout.addWidget(mc_title)
 
@@ -516,6 +516,9 @@ class ModelMonitoringDialog(QDialog):
         if self._model_selector.count() > 0:
             self._model_selector.setCurrentIndex(selected_idx)
         self._model_selector.blockSignals(False)
+        self._switch_btn.setText(
+            "Muat Model Aktif" if len(models) <= 1 else "Ganti & Muat Model"
+        )
 
         # 3-6. Inference metrics (separate)
         self._lbl_total_inf.setText(str(summary.total_inferences))
@@ -556,7 +559,7 @@ class ModelMonitoringDialog(QDialog):
 
         self._fb_note_label.setText(
             f"{summary.positive_feedback_note} "
-            "Model eksperimental (M1/M2-A/M2-B) belum tervalidasi untuk penggunaan klinis."
+            "CASSANDRA adalah pendamping refleksi non-klinis dan bukan layanan diagnosis atau terapi medis."
         )
 
         # 11. Recent inference table

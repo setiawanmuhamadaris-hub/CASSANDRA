@@ -4,20 +4,19 @@ Runs against an isolated temporary SQLite database (NEVER modifies ``data/cassan
 Tests:
 1. GGUF header metadata (``general.architecture == 'qwen35'``), file size, and SHA-256.
 2. ``llama-server.exe --version`` and actual launch args.
-3. ModelMonitoringDialog selection UI & availability display for ``qwen35-2b-q4-k-m``.
+3. ModelMonitoringDialog selection UI & availability display for sole model ``qwen35-2b-q4-k-m``.
 4. Real ``llama-server`` startup on RTX 3050 6 GB (measuring RAM/VRAM before & after,
    actual GPU offloaded layers, load duration).
-   - If blocked by Windows Smart App Control (WinError 4551) or startup fails, verifies
-     non-crashing recovery and recorded automatic fallback to ``base-qwen3-0.6b``.
-5. If ``llama-server`` starts cleanly:
-   - 10 consecutive messages in a live PySide6 GUI session (``ChatPanel`` +
-     ``ChatSessionController`` + ``_PythonWorkerThread``), including personal memory
-     grounding from SQLite and adaptive greeting.
-   - 1 real mock tool-call round-trip (Qwen3.5 -> Python policy validation -> mock tool
-     execution -> Qwen3.5 synthesis).
-   - Timeout, cancellation, unload/reload, clean shutdown (verifying VRAM returns to
-     baseline and process exits), and fallback to ``base-qwen3-0.6b``.
-   - Privacy audit confirming ZERO raw user/memory/assistant text in ``inference_logs``.
+5. Live 10-turn Indonesian PySide6 GUI session (``ChatPanel`` +
+   ``ChatSessionController`` + ``_PythonWorkerThread``), including:
+   - Deterministic personal fact recall (name/institution) AND LLM-grounded memory retrieval.
+   - Adaptive greeting.
+   - Simulated inference error recovery in the live GUI session.
+6. Live mock tool-call round-trip through ``InferenceEngine`` + ``ToolOrchestrator``
+   (Qwen3.5 -> Python policy validation -> mock tool execution -> Qwen3.5 synthesis).
+7. Cancellation, unload/reload, clean shutdown (verifying VRAM returns to baseline and
+   process exits cleanly).
+8. Privacy audit confirming ZERO raw user/memory/assistant text in ``inference_logs``.
 
 Usage:
     python scripts/verify_qwen35_live.py
@@ -57,8 +56,7 @@ from core.inference import (
     InferenceEngine,
     InferenceResult,
 )
-from core.llama_server_manager import LlamaServerStartupError
-from core.model_loader import ModelLoader, SwitchResult
+from core.model_loader import ModelLoader
 from core.model_monitor import ModelMonitor
 from core.model_registry import ModelRegistry, resolve_adapter_availability
 from core.tool_orchestrator import ToolDefinition, ToolOrchestrator, ToolPolicy
@@ -69,12 +67,12 @@ from desktop.ui.monitoring_dialog import ModelMonitoringDialog
 TEN_TURN_MESSAGES: tuple[str, ...] = (
     "Halo, apa kabar?",
     "Aku sedang merasa sedikit lelah hari ini.",
-    "Sepertinya banyak pekerjaan yang harus aku selesaikan.",
+    "Sepertinya banyak tugas kuliah yang harus aku selesaikan.",
     "Aku bingung harus mulai dari mana.",
     "Menurutmu apa langkah kecil yang bisa aku lakukan?",
     "Sebutin siapa namaku dan di mana aku kuliah?",
+    "Bantu aku atur waktu belajar untuk jurusanku di kampus supaya tidak keteteran.",
     "Aku juga sedang mengerjakan proyek pribadi.",
-    "Kadang aku merasa sulit membagi waktu.",
     "Terima kasih, aku akan mencoba.",
     "Bisa rangkum singkat percakapan kita hari ini?",
 )
@@ -99,7 +97,7 @@ def main() -> int:
         "llama_server_launch": {},
         "gui_10_turn_test": {"executed": False},
         "tool_round_trip_test": {"executed": False},
-        "recovery_and_fallback_test": {},
+        "lifecycle_and_recovery_test": {},
         "privacy_audit": {},
         "blockers": [],
     }
@@ -137,7 +135,7 @@ def main() -> int:
 
         ExperienceStore(db_path=db_path)
         registry = ModelRegistry(db_path=db_path, project_root=PROJECT_ROOT)
-        registry.sync_from_config(config)
+        registry.sync_from_config(config, prune_unlisted=True)
         monitor = ModelMonitor(
             db_path=db_path,
             privacy_mode=True,
@@ -180,19 +178,15 @@ def main() -> int:
         greeting_engine = AdaptiveGreetingEngine(memory_manager=mem_mgr)
         greeting = greeting_engine.generate_greeting(session_id="live-qwen35-check")
 
-        qwen35_mv = registry.get_model("qwen35-2b-q4-k-m")
-        base_mv = registry.get_model("base-qwen3-0.6b")
-        assert qwen35_mv is not None and base_mv is not None
+        qwen35_mv = registry.get_active_model()
+        assert qwen35_mv is not None and qwen35_mv.model_id == "qwen35-2b-q4-k-m"
+        assert registry.get_fallback_model(config) is None
         avail_ok, avail_note = resolve_adapter_availability(
             qwen35_mv, project_root=PROJECT_ROOT
         )
 
-        # Build runtime components
+        # Build runtime components (Qwen3.5-2B via llama.cpp as sole primary model)
         loader = ModelLoader.from_config(config)
-        loader.configure_version(
-            registry_model_id=base_mv.model_id,
-            base_model=base_mv.base_model,
-        )
         llama_backend = LlamaCppBackend.from_app_config(config, project_root=PROJECT_ROOT)
 
         mock_tool_hits: list[dict[str, Any]] = []
@@ -239,11 +233,12 @@ def main() -> int:
             memory_retriever=mem_retriever,
             llama_backend=llama_backend,
             registry=registry,
-            fallback_version=base_mv,
+            fallback_version=None,
             tool_orchestrator=tool_orch,
         )
+        engine.configure_active_version(qwen35_mv)
 
-        # 1. Verify UI ModelMonitoringDialog lists Qwen3.5 selectable
+        # 1. Verify UI ModelMonitoringDialog & ChatPanel show ONLY Qwen3.5-2B
         panel = ChatPanel()
         controller = ChatSessionController(
             chat_panel=panel,
@@ -265,35 +260,46 @@ def main() -> int:
             for i in range(dlg._model_selector.count())
         ]
         report["ui_selection_check"] = {
-            "qwen35_selectable_in_ui": "qwen35-2b-q4-k-m" in selector_ids,
+            "sole_model_qwen35_in_ui": selector_ids == ["qwen35-2b-q4-k-m"],
             "selector_model_ids": selector_ids,
+            "chat_panel_footer_text": panel._footer_meta.text(),
+            "zero_legacy_06b_in_footer": "0.6b" not in panel._footer_meta.text().lower(),
             "availability_ok": avail_ok,
             "availability_note": avail_note,
             "adaptive_greeting_ok": greeting.should_display and ("Aris" in greeting.message),
         }
         dlg.close()
 
-        # 2. Attempt real switch to Qwen3.5-2B Q4_K_M through GUI controller
-        switch_results: list[SwitchResult] = []
-        controller.model_switched.connect(switch_results.append)
+        # 2. Preload Qwen3.5-2B Q4_K_M on RTX 3050 via llama-server
         planned_args = llama_backend.server_manager.build_launch_args()
         report["llama_server_launch"]["planned_launch_args"] = planned_args
 
-        controller.request_switch_model("qwen35-2b-q4-k-m")
-        _wait_for(lambda: len(switch_results) == 1, qapp, timeout_s=120.0)
-        sw = switch_results[0]
-        after_load_mem = measure_llama_memory_snapshot()
+        try:
+            engine.load_active_model()
+            load_ok = llama_backend.is_loaded
+            load_err = None
+        except Exception as exc:
+            load_ok = False
+            load_err = str(exc)
 
+        after_load_mem = measure_llama_memory_snapshot()
         report["llama_server_launch"].update(
             {
-                "switch_success": sw.success,
-                "active_model_id_after_switch": sw.active_model_id,
-                "fell_back": sw.fell_back,
-                "message": sw.message,
-                "error": sw.error,
+                "load_success": load_ok,
+                "active_model_id": engine.active_model_id,
+                "active_backend": engine.active_backend_name,
+                "error": load_err,
                 "runtime_version": llama_backend.runtime_version,
                 "offloaded_layers": llama_backend.server_manager.offloaded_layers,
                 "total_layers": llama_backend.server_manager.total_layers,
+                "gpu_log_evidence": [
+                    ln
+                    for ln in llama_backend.server_manager.recent_log_lines(250)
+                    if any(
+                        k in ln.lower()
+                        for k in ("offload", "cuda0", "rtx 3050", "model buffer", "kv buffer")
+                    )
+                ][:12],
                 "startup_ms": llama_backend.server_manager.last_startup_ms,
                 "memory_after_load": {
                     "ram_available_mb": after_load_mem.ram_available_mb,
@@ -304,25 +310,13 @@ def main() -> int:
             }
         )
 
-        if not sw.success:
-            report["blockers"].append(sw.error or sw.message)
-            events = registry.list_switch_events()
-            report["recovery_and_fallback_test"] = {
-                "app_remained_open": True,
-                "active_model_rolled_back_to_base": (
-                    registry.get_active_model() is not None
-                    and registry.get_active_model().model_id == "base-qwen3-0.6b"  # type: ignore[union-attr]
-                ),
-                "fallback_event_recorded": any(
-                    ev.status == "fallback" and ev.to_model_id == "qwen35-2b-q4-k-m"
-                    for ev in events
-                ),
-            }
+        if not load_ok:
+            report["blockers"].append(load_err or "Failed to start llama-server")
             controller.shutdown(timeout_ms=5000, unload_model=True)
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return 2
 
-        # 3. Real 10-turn GUI conversation on Qwen3.5-2B Q4_K_M
+        # 3. Live 10-turn Indonesian GUI conversation on Qwen3.5-2B Q4_K_M
         completed: list[InferenceResult] = []
         failed: list[str] = []
         controller.turn_completed.connect(completed.append)
@@ -350,28 +344,68 @@ def main() -> int:
                     "model_id": res.model_id,
                     "runtime_backend": res.runtime_backend,
                     "resolution_source": res.resolution_source,
+                    "retrieved_memory_count": len(res.retrieved_memory_ids),
                     "prompt_tokens": res.prompt_tokens,
                     "generated_tokens": res.generated_tokens,
                     "latency_ms": res.latency_ms,
                     "tokens_per_second": res.tokens_per_second,
                     "peak_vram_mb": res.peak_vram_mb,
                     "reply_length_chars": len(res.response_text),
-                    "memory_grounded": (
+                    "has_think_leak": "<think>" in res.response_text.lower(),
+                    "deterministic_identity_recall": (
                         ("aris" in res.response_text.lower() and "udinus" in res.response_text.lower())
                         if idx == 6
+                        else None
+                    ),
+                    "llm_memory_grounded": (
+                        (
+                            res.used_model
+                            and len(res.retrieved_memory_ids) > 0
+                            and any(
+                                kw in res.response_text.lower()
+                                for kw in ("informatika", "udinus", "aris", "kuliah")
+                            )
+                        )
+                        if idx == 7
                         else None
                     ),
                 }
             )
 
+        # 3b. Simulated inference error recovery in the same live GUI session
+        orig_post = llama_backend._http_post
+
+        def _sim_err_post(*_a: Any, **_k: Any):
+            from core.backends.base_backend import BackendTimeoutError
+
+            raise BackendTimeoutError("Simulasi timeout inference sementara")
+
+        llama_backend._http_post = _sim_err_post  # type: ignore[method-assign]
+        failed_before = len(failed)
+        assert panel.submit_text("Tes simulasi error sementara.") is True
+        err_caught = _wait_for(lambda: len(failed) > failed_before, qapp, timeout_s=15.0)
+        llama_backend._http_post = orig_post  # type: ignore[method-assign]
+
+        # Recovery turn immediately after simulated error
+        done_before_rec = len(completed)
+        assert panel.submit_text("Halo lagi, apa kamu masih siap mendengarkanku?") is True
+        recovered_ok = _wait_for(
+            lambda: len(completed) > done_before_rec, qapp, timeout_s=60.0
+        )
+        recovery_reply = completed[-1] if recovered_ok else None
+
         report["gui_10_turn_test"] = {
             "executed": True,
             "completed_turns": len(turn_metrics),
-            "failed_count": len(failed),
+            "failed_count_during_10_turns": failed_before,
+            "simulated_error_caught_cleanly": err_caught,
+            "recovered_after_error": recovered_ok,
+            "recovery_reply_len": len(recovery_reply.response_text) if recovery_reply else 0,
+            "zero_think_tag_leaks": all(not t["has_think_leak"] for t in turn_metrics),
             "turns": turn_metrics,
         }
 
-        # 4. Real mock tool-call round-trip through Python policy orchestrator
+        # 4. Live mock tool-call round-trip through Python policy orchestrator
         engine.set_tool_calling_enabled(True)
         tool_res = engine.generate_reply(
             "Tolong cek menggunakan tool get_campus_library_status apakah perpustakaan kampus UDINUS buka hari ini dan tutup jam berapa?"
@@ -405,7 +439,7 @@ def main() -> int:
         controller.shutdown(timeout_ms=8000, unload_model=True)
         after_shutdown_mem = measure_llama_memory_snapshot()
 
-        report["recovery_and_fallback_test"] = {
+        report["lifecycle_and_recovery_test"] = {
             "cancel_ok": cancel_ok,
             "server_stopped_after_unload": server_stopped_after_unload,
             "reloaded_ok": reloaded_ok,

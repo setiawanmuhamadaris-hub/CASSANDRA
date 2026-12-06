@@ -306,7 +306,7 @@ class ChatPanel(QWidget):
         footer_row.setContentsMargins(2, 0, 2, 0)
         footer_row.setSpacing(6)
         self._footer_meta = QLabel(
-            "Lokal · Qwen3-0.6B (FP16)",
+            "Lokal · Qwen3.5-2B Q4_K_M (llama.cpp)",
             self,
         )
         self._footer_meta.setObjectName("footerMeta")
@@ -564,16 +564,16 @@ class ChatPanel(QWidget):
         """Update idle status and footer when local model is loaded or unloaded."""
         self._model_loaded = bool(loaded)
         if loaded:
-            self._idle_status_text = detail or "Siap · Qwen3-0.6B aktif (CUDA FP16)"
+            self._idle_status_text = detail or "Siap · Qwen3.5-2B Q4_K_M aktif (llama.cpp CUDA)"
             self._footer_meta.setText(
-                "Lokal · Qwen3-0.6B aktif (CUDA) · Enter kirim, Shift+Enter baris baru"
+                "Lokal · Qwen3.5-2B Q4_K_M aktif (llama.cpp) · Enter kirim, Shift+Enter baris baru"
             )
             if not self._is_loading and not self._error_message:
                 self.set_status(self._idle_status_text, level="ok")
         else:
             self._idle_status_text = detail or DEFAULT_IDLE_STATUS_ID
             self._footer_meta.setText(
-                "Lokal · Qwen3-0.6B belum dimuat · Enter kirim, Shift+Enter baris baru"
+                "Lokal · Qwen3.5-2B Q4_K_M belum dimuat · Enter kirim, Shift+Enter baris baru"
             )
             if not self._is_loading and not self._error_message:
                 self.set_status(self._idle_status_text, level="info")

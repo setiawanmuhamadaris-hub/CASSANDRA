@@ -1,9 +1,10 @@
-"""SQLite-backed Model Registry for CASSANDRA (Milestone 4).
+"""SQLite-backed Model Registry for CASSANDRA.
 
-Tracks base models and experimental LoRA adapter versions (M1, M2-A, M2-B, etc.)
-inside the existing local SQLite database (``data/cassandra.db``), computes
-deterministic SHA-256 hashes for local adapter artifacts, manages the single
-active model flag, audits switch/fallback events, and supports local JSON export.
+Tracks CASSANDRA's primary local GGUF model (``Qwen3.5-2B Q4_K_M`` via
+``llama.cpp``) and future compatible LoRA adapter versions inside the local
+SQLite database (``data/cassandra.db``), computes deterministic SHA-256 hashes,
+enforces adapter-to-base compatibility guards, manages the single active model
+flag, audits switch/fallback events, and supports local JSON export.
 """
 
 from __future__ import annotations
@@ -581,34 +582,86 @@ class ModelRegistry:
             ).fetchone()
             return self._row_to_model(updated) if updated is not None else None
 
+    def remove_model(self, model_id: str) -> bool:
+        """Delete a model registration entry without touching inference logs or personal data."""
+        clean_id = (model_id or "").strip()
+        if not clean_id:
+            return False
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM model_registry WHERE model_id = ?",
+                (clean_id,),
+            )
+            return cur.rowcount > 0
+
+    def prune_unlisted_models(self, keep_model_ids: list[str] | set[str]) -> list[str]:
+        """Remove obsolete/unlisted model_registry entries while preserving all user data/logs."""
+        keep = {str(mid).strip() for mid in keep_model_ids if str(mid).strip()}
+        if not keep:
+            return []
+        removed: list[str] = []
+        with self._transaction() as conn:
+            rows = conn.execute("SELECT model_id FROM model_registry").fetchall()
+            for r in rows:
+                mid = str(r["model_id"])
+                if mid not in keep:
+                    conn.execute("DELETE FROM model_registry WHERE model_id = ?", (mid,))
+                    removed.append(mid)
+        if removed:
+            logger.info("Pruned obsolete models from model_registry: %s", removed)
+        return removed
+
     def sync_from_config(
         self,
         config: Optional[dict[str, Any]],
+        *,
+        prune_unlisted: bool = False,
     ) -> list[ModelVersion]:
-        """Synchronize configured models into SQLite without resetting active choice."""
+        """Synchronize configured models into SQLite without touching personal data."""
         cfg = config or {}
         reg_cfg = cfg.get("model_registry", {})
         entries = reg_cfg.get("registered_models") or []
+        configured_ids: list[str] = []
 
         if not entries:
-            base_id = str(cfg.get("model", {}).get("model_id", "Qwen/Qwen3-0.6B"))
-            self.register_model(
-                model_id="base-qwen3-0.6b",
-                display_name=f"Base — {base_id}",
-                base_model=base_id,
-                training_stage="base",
-                notes="Baseline model default.",
+            lc_cfg = cfg.get("llama_cpp", {}) if isinstance(cfg.get("llama_cpp"), dict) else {}
+            default_id = str(
+                reg_cfg.get("default_active_model_id")
+                or lc_cfg.get("model_alias")
+                or "qwen35-2b-q4-k-m"
             )
+            base_id = str(
+                lc_cfg.get("base_model")
+                or cfg.get("model", {}).get("base_model")
+                or "Qwen/Qwen3.5-2B"
+            )
+            self.register_model(
+                model_id=default_id,
+                display_name="Qwen3.5-2B Q4_K_M",
+                base_model=base_id,
+                runtime_backend="llama.cpp",
+                quantization=str(lc_cfg.get("quantization", "Q4_K_M")),
+                model_path=lc_cfg.get("model_path", "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf"),
+                model_sha256=lc_cfg.get("expected_sha256"),
+                context_length=int(lc_cfg.get("context_length", 4096)),
+                training_stage="base",
+                status="stable",
+                notes="Model utama lokal CASSANDRA (llama.cpp CUDA).",
+            )
+            configured_ids.append(default_id)
         else:
             for item in entries:
                 if not isinstance(item, dict) or not item.get("model_id"):
                     continue
+                mid = str(item["model_id"])
+                configured_ids.append(mid)
                 self.register_model(
-                    model_id=str(item["model_id"]),
-                    display_name=str(item.get("display_name") or item["model_id"]),
+                    model_id=mid,
+                    display_name=str(item.get("display_name") or mid),
                     base_model=str(
                         item.get("base_model")
-                        or cfg.get("model", {}).get("model_id", "Qwen/Qwen3-0.6B")
+                        or cfg.get("model", {}).get("base_model")
+                        or "Qwen/Qwen3.5-2B"
                     ),
                     base_model_revision=item.get("base_model_revision"),
                     adapter_path=item.get("adapter_path"),
@@ -618,7 +671,7 @@ class ModelRegistry:
                     evaluation_report_path=item.get("evaluation_report_path"),
                     notes=str(item.get("notes", "")),
                     set_active=False,
-                    runtime_backend=str(item.get("runtime_backend", "transformers")),
+                    runtime_backend=str(item.get("runtime_backend", "llama.cpp")),
                     quantization=item.get("quantization"),
                     model_path=item.get("model_path"),
                     model_sha256=item.get("model_sha256"),
@@ -627,12 +680,14 @@ class ModelRegistry:
                     status=str(item.get("status", "stable")),
                 )
 
-        # Ensure exactly one stable active model if none is active yet
+        if prune_unlisted and configured_ids:
+            self.prune_unlisted_models(configured_ids)
+
+        # Ensure exactly one valid active model if none is active yet
         if self.get_active_model() is None:
             default_id = str(
                 reg_cfg.get("default_active_model_id")
-                or reg_cfg.get("fallback_model_id")
-                or "base-qwen3-0.6b"
+                or (configured_ids[0] if configured_ids else "qwen35-2b-q4-k-m")
             )
             if self.get_model(default_id) is not None:
                 self.set_active_model(default_id)
@@ -695,18 +750,18 @@ class ModelRegistry:
     def get_fallback_model(
         self, config: Optional[dict[str, Any]] = None
     ) -> Optional[ModelVersion]:
-        """Return the configured stable fallback model version."""
+        """Return the configured fallback model version, or None when single-model mode has no fallback."""
         cfg = config or {}
-        fallback_id = str(
-            cfg.get("model_registry", {}).get("fallback_model_id", "base-qwen3-0.6b")
-        )
-        found = self.get_model(fallback_id)
-        if found is not None:
-            return found
-        for m in self.list_models():
+        reg_cfg = cfg.get("model_registry", {})
+        if isinstance(reg_cfg, dict) and "fallback_model_id" in reg_cfg:
+            raw_fb = reg_cfg.get("fallback_model_id")
+            if raw_fb is None or not str(raw_fb).strip():
+                return None
+            return self.get_model(str(raw_fb).strip())
+        models = self.list_models()
+        for m in models:
             if not m.adapter_path:
                 return m
-        models = self.list_models()
         return models[0] if models else None
 
     def record_switch_event(

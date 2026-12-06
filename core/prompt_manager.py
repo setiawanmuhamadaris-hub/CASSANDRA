@@ -1,8 +1,8 @@
-"""Prompt management and bounded Qwen3 chat formatting for CASSANDRA.
+"""Prompt management and bounded Qwen3.5 chat formatting for CASSANDRA.
 
 Keeps fixed safety instructions logically separate from user content, defaults
 to natural Indonesian responses, enforces a bounded prompt token budget, and
-uses Qwen3's official chat template in non-thinking conversational mode.
+uses Qwen3.5's chat template in non-thinking conversational mode.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ class BuiltPrompt:
 
 
 class PromptManager:
-    """Constructs bounded, safety-separated prompts for Qwen3-0.6B."""
+    """Constructs bounded, safety-separated prompts for Qwen3.5-2B."""
 
     def __init__(
         self,

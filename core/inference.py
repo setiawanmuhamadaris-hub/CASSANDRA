@@ -200,7 +200,7 @@ class InferenceEngine:
         memory_retriever: Optional[Any] = None,
         personal_fact_resolver: Optional[Any] = None,
         llama_backend: Optional[LlamaCppBackend] = None,
-        active_backend_name: str = "transformers",
+        active_backend_name: Optional[str] = None,
         registry: Optional[ModelRegistry] = None,
         fallback_version: Optional[ModelVersion] = None,
         tool_orchestrator: Optional[ToolOrchestrator] = None,
@@ -211,6 +211,17 @@ class InferenceEngine:
         mem_cfg = cfg.get("memory", {})
         lc_cfg = cfg.get("llama_cpp", {})
         model_cfg = cfg.get("model", {})
+        resolved_backend = (
+            active_backend_name
+            if active_backend_name is not None
+            else (
+                "llama.cpp"
+                if llama_backend is not None
+                and str(model_cfg.get("runtime_backend", "llama.cpp")).strip().lower()
+                == "llama.cpp"
+                else "transformers"
+            )
+        )
         prompt_manager = PromptManager(
             max_prompt_tokens=int(inf_cfg.get("max_prompt_tokens", 2048)),
             max_history_messages=int(inf_cfg.get("max_history_messages", 16)),
@@ -230,7 +241,7 @@ class InferenceEngine:
             do_sample=bool(inf_cfg.get("do_sample", True)),
             max_memory_context_tokens=int(mem_cfg.get("max_context_tokens", 220)),
             llama_backend=llama_backend,
-            active_backend_name=active_backend_name,
+            active_backend_name=resolved_backend,
             registry=registry,
             fallback_version=fallback_version,
             tool_orchestrator=tool_orchestrator,
@@ -485,10 +496,32 @@ class InferenceEngine:
                 ):
                     self._transformers_backend.unload()
 
-                # Restore explicit stable fallback (e.g. base-qwen3-0.6b) or previous Transformers spec
+                # Restore explicit configured fallback or previous active backend without silently re-activating legacy models
                 if fb is not None and (fb.runtime_backend or "transformers").strip().lower() == "transformers":
                     self.configure_active_version(fb)
-                else:
+                    if was_loaded and load_now:
+                        try:
+                            self._transformers_backend.load()
+                        except Exception as fb_exc:
+                            logger.warning(
+                                "Could not eagerly reload fallback model '%s': %s",
+                                self.active_model_id,
+                                fb_exc,
+                            )
+                    return SwitchResult(
+                        success=False,
+                        active_model_id=self.active_model_id,
+                        previous_model_id=prev_id,
+                        fell_back=True,
+                        loaded_now=self.is_model_loaded,
+                        message=(
+                            f"Gagal memuat '{target_version.model_id}'. "
+                            f"Kembali otomatis ke model stabil '{self.active_model_id}'."
+                        ),
+                        error=err_msg,
+                    )
+
+                if prev_backend_name == "transformers":
                     self._loader.configure_version(
                         registry_model_id=prev_transformers_spec[0],
                         base_model=prev_transformers_spec[1],
@@ -496,27 +529,37 @@ class InferenceEngine:
                         adapter_sha256=prev_transformers_spec[3],
                     )
                     self._active_backend_name = "transformers"
+                    if was_loaded and load_now:
+                        try:
+                            self._transformers_backend.load()
+                        except Exception as fb_exc:
+                            logger.warning(
+                                "Could not eagerly reload previous model '%s': %s",
+                                self.active_model_id,
+                                fb_exc,
+                            )
+                    return SwitchResult(
+                        success=False,
+                        active_model_id=self.active_model_id,
+                        previous_model_id=prev_id,
+                        fell_back=True,
+                        loaded_now=self.is_model_loaded,
+                        message=(
+                            f"Gagal memuat '{target_version.model_id}'. "
+                            f"Kembali otomatis ke model stabil '{self.active_model_id}'."
+                        ),
+                        error=err_msg,
+                    )
 
-                if was_loaded and load_now:
-                    try:
-                        self._transformers_backend.load()
-                    except Exception as fb_exc:
-                        logger.warning(
-                            "Could not eagerly reload fallback model '%s': %s",
-                            self.active_model_id,
-                            fb_exc,
-                        )
-
+                # Single-model llama.cpp mode with no fallback configured: remain on llama.cpp and surface error cleanly
+                self._active_backend_name = "llama.cpp"
                 return SwitchResult(
                     success=False,
                     active_model_id=self.active_model_id,
                     previous_model_id=prev_id,
-                    fell_back=True,
-                    loaded_now=self.is_model_loaded,
-                    message=(
-                        f"Gagal memuat '{target_version.model_id}'. "
-                        f"Kembali otomatis ke model stabil '{self.active_model_id}'."
-                    ),
+                    fell_back=False,
+                    loaded_now=False,
+                    message=f"Gagal memuat '{target_version.model_id}' pada backend llama.cpp.",
                     error=err_msg,
                 )
 
@@ -1127,9 +1170,8 @@ class InferenceEngine:
     ) -> Optional[InferenceResult]:
         """Execute one turn through LlamaCppBackend (+ optional ToolOrchestrator).
 
-        Returns ``None`` ONLY when startup fails and automatic fallback to
-        Transformers Base Qwen3-0.6B succeeds so caller can immediately complete
-        the turn on Base.
+        Returns ``None`` ONLY when startup fails and an explicit Transformers
+        fallback model is configured so the caller can complete the turn on it.
         """
         assert self._llama_backend is not None
         llama = self._llama_backend
@@ -1170,7 +1212,7 @@ class InferenceEngine:
                 )
                 llama.unload()
 
-                # Automatic recorded fallback to stable Base Qwen3-0.6B when configured
+                # Automatic recorded fallback when an explicit fallback_version is configured
                 if (
                     self._fallback_version is not None
                     and (self._fallback_version.runtime_backend or "transformers").lower()
@@ -1240,11 +1282,26 @@ class InferenceEngine:
                 )
 
         # Build bounded OpenAI-style messages reusing PromptManager & fixed safety separation
+        tools_active = bool(
+            self._tool_calling_enabled
+            and self._tool_orchestrator is not None
+            and self._tool_orchestrator.list_allowed_openai_tools()
+        )
+        extra_note = assessment.extra_system_instruction
+        if tools_active:
+            tool_guidance = (
+                "Jika pertanyaan pengguna membutuhkan data faktual yang tersedia pada "
+                "fungsi/tool terdaftar, panggil tool yang paling relevan terlebih dahulu "
+                "sebelum menjawab."
+            )
+            extra_note = (
+                f"{extra_note}\n{tool_guidance}" if extra_note else tool_guidance
+            )
         built = self._prompt_manager.build_prompt(
             user_message=cleaned_message,
             history=history,
             tokenizer=None,
-            extra_safety_note=assessment.extra_system_instruction,
+            extra_safety_note=extra_note,
             memory_context=memory_context_block,
             max_memory_tokens=self._max_memory_context_tokens,
         )

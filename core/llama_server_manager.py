@@ -23,8 +23,6 @@ import socket
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,7 +93,7 @@ class LlamaServerConfig:
     flash_attn: Optional[str] = "auto"
     no_webui: bool = True
     no_mmproj: bool = True
-    log_verbosity: int = 3
+    log_verbosity: int = 4
     startup_timeout_s: float = 90.0
     shutdown_timeout_s: float = 10.0
     health_poll_interval_s: float = 0.25
@@ -139,20 +137,29 @@ class LlamaServerConfig:
 
 
 def _default_http_get(url: str, timeout_s: float) -> tuple[int, str]:
-    req = urllib.request.Request(url, method="GET")
+    """Direct localhost HTTP GET bypassing any system HTTP proxy variables."""
+    import http.client
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    conn = http.client.HTTPConnection(host, port, timeout=max(0.5, float(timeout_s)))
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            return int(getattr(resp, "status", 200)), body
-    except urllib.error.HTTPError as exc:
-        body = ""
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
+        return int(resp.status), body
+    except (http.client.HTTPException, TimeoutError, OSError):
+        return 0, ""
+    finally:
         try:
-            body = exc.read().decode("utf-8", errors="replace")
+            conn.close()
         except Exception:
             pass
-        return int(exc.code), body
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return 0, ""
 
 
 def _default_is_port_open(host: str, port: int, timeout_s: float = 0.25) -> bool:
@@ -205,6 +212,7 @@ class LlamaServerManager:
         self._lock = threading.RLock()
         self._process: Any = None
         self._active_model_path: Optional[Path] = None
+        self._active_model_alias: Optional[str] = None
         self._active_launch_args: tuple[str, ...] = ()
         self._runtime_version: Optional[str] = None
         self._last_error: Optional[str] = None
@@ -355,7 +363,7 @@ class LlamaServerManager:
         ngl = int(n_gpu_layers if n_gpu_layers is not None else self._config.n_gpu_layers)
         alias = (model_alias or self._config.model_alias or "").strip()
 
-        args: list[str] = [
+        args = [
             str(binary),
             "-m",
             str(resolved_model),
@@ -394,7 +402,7 @@ class LlamaServerManager:
         return args
 
     def check_health(self, timeout_s: float = 2.0) -> tuple[bool, str]:
-        """Query GET /health and GET /v1/models on the local loopback endpoint."""
+        """Query GET /health and GET /v1/models on the local loopback server."""
         code, body = self._http_get(f"{self.base_url}/health", timeout_s)
         if code != 200:
             if code == 503:
@@ -587,6 +595,8 @@ class LlamaServerManager:
             )
 
             t0 = time.perf_counter()
+            effective_alias = (model_alias or self._config.model_alias or "qwen35-2b-q4-k-m").strip()
+
             try:
                 if self._popen_factory is not None:
                     proc = self._popen_factory(launch_args)
@@ -611,7 +621,7 @@ class LlamaServerManager:
                         "Windows Application Control / Smart App Control memblokir "
                         f"eksekusi '{resolved_binary.name}' karena binary tidak ditandatangani "
                         f"secara digital (WinError {winerr or 4551}). "
-                        "Gunakan build bertanda tangan resmi atau kembali ke model Base Qwen3-0.6B."
+                        "Gunakan runtime bertanda tangan resmi."
                     )
                 else:
                     msg = f"Gagal menjalankan llama-server: {exc}"
@@ -620,6 +630,7 @@ class LlamaServerManager:
 
             self._process = proc
             self._active_model_path = resolved_model
+            self._active_model_alias = effective_alias
             self._active_launch_args = tuple(launch_args)
             self._started_at = time.monotonic()
 
@@ -632,7 +643,7 @@ class LlamaServerManager:
                 )
                 self._reader_thread.start()
 
-            # Wait for /health and /v1/models readiness within startup_timeout_s
+            # Wait for server readiness within startup_timeout_s
             deadline = time.monotonic() + max(0.2, float(self._config.startup_timeout_s))
             poll_interval = max(0.02, float(self._config.health_poll_interval_s))
             last_reason = "starting"
@@ -685,6 +696,7 @@ class LlamaServerManager:
             proc = self._process
             self._process = None
             self._active_model_path = None
+            self._active_model_alias = None
             self._started_at = None
             if proc is None:
                 return True
@@ -732,7 +744,7 @@ class LlamaServerManager:
             return True
 
     def status_summary(self) -> dict[str, Any]:
-        """Return observable, metadata-only llama-server lifecycle status."""
+        """Return observable, metadata-only server lifecycle status."""
         alive = self.is_process_alive
         return {
             "running": alive,
