@@ -88,16 +88,40 @@ _CATEGORY_LABELS_ID: dict[str, str] = {
 }
 
 _KEY_LABELS_ID: dict[str, str] = {
-    "profile.name": "Nama pengguna",
+    "profile.preferred_name": "Nama panggilan utama pengguna",
+    "profile.name": "Nama panggilan pengguna",
+    "profile.full_name": "Nama lengkap pengguna (sebut hanya jika diminta)",
     "profile.location": "Domisili pengguna",
+    "profile.hobbies": "Hobi pengguna",
     "education.major": "Jurusan kuliah pengguna",
     "education.institution": "Kampus/institusi pengguna",
     "education.current": "Pendidikan pengguna",
     "work.role": "Pekerjaan pengguna",
+    "preference.pronoun_style": "Preferensi sapaan/kata ganti pengguna",
     "preference.response_length": "Preferensi panjang jawaban pengguna",
     "preference.communication_style": "Preferensi gaya komunikasi pengguna",
     "preference.listening_first": "Preferensi pendampingan pengguna",
+    "preference.liked_topics": "Topik yang disukai pengguna",
+    "preference.avoid_topics": "Topik yang dihindari pengguna",
 }
+
+_FULL_NAME_QUERY_RE = re.compile(
+    r"\b(?:nama\s+lengkap|full\s+name|nama\s+resmi)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_ADDRESS_QUERY_RE = re.compile(
+    r"\b(?:alamat(?:\s+rumah)?(?:ku|\s+(?:saya|aku))?|rumah(?:ku|\s+(?:saya|aku))\s+di\s*mana"
+    r"|alamat\s+yang\s+(?:pernah\s+)?(?:ku|aku|saya)\s*(?:simpan|kasih|sebut)"
+    r"|my\s+(?:home\s+|saved\s+)?address)\b",
+    re.IGNORECASE,
+)
+
+_EPISODE_RECALL_CUE_RE = re.compile(
+    r"\b(?:pernah\s+(?:ku|aku|saya)?\s*cerita(?:kan)?|cerita(?:ku|\s+kemarin)"
+    r"|masalah(?:ku|\s+kemarin|\s+yang\s+kemarin)|yang\s+kemarin|gimana\s+kelanjutan|kelanjutan(?:nya)?)\b",
+    re.IGNORECASE,
+)
 
 
 def format_memory_fact_line(item: MemoryItem) -> str:
@@ -133,6 +157,13 @@ class RetrievalResult:
     context_block: str
     estimated_tokens: int
     used_fts5: bool
+    resolved_people: tuple[Any, ...] = ()
+    retrieved_episodes: tuple[Any, ...] = ()
+    retrieved_threads: tuple[Any, ...] = ()
+    ambiguous_entity: bool = False
+    ambiguous_candidates: tuple[Any, ...] = ()
+    clarification_hint: Optional[str] = None
+    sensitive_used: bool = False
 
     @property
     def memory_ids(self) -> tuple[str, ...]:
@@ -384,6 +415,135 @@ class MemoryRetriever:
         final_block = "\n".join(lines)
         return final_block, self._estimate_tokens(final_block, tokenizer), tuple(included)
 
+    def _build_longitudinal_lines(
+        self,
+        *,
+        query: str,
+        history: Optional[Sequence[dict[str, str]]],
+    ) -> tuple[list[str], tuple[Any, ...], tuple[Any, ...], tuple[Any, ...], bool, Optional[str], bool]:
+        """Resolve people, episodes, ongoing threads, and explicitly requested sensitive data."""
+        from continual_learning.memory.longitudinal_memory import RELATIONSHIP_DISPLAY_ID
+
+        lines: list[str] = []
+        store = self._manager.longitudinal
+        resolution = store.resolve_person_references(query, history=history)
+
+        matched_people = list(resolution.matched_people)
+        episodes: list[Any] = []
+        threads: list[Any] = []
+        seen_ep_ids: set[str] = set()
+        seen_th_ids: set[str] = set()
+
+        # 1. Ambiguity instruction (NEVER guess between two matching people)
+        if resolution.ambiguous and resolution.clarification_hint:
+            lines.append(f"- CATATAN AMBIGUITAS: {resolution.clarification_hint}")
+            for cand in resolution.ambiguous_candidates[:3]:
+                lines.append(f"- Kandidat orang: {cand.display_label}")
+
+        # 2. Directly resolved people -> pull their linked episodes & threads
+        if matched_people:
+            for person in matched_people[:3]:
+                rel_id = RELATIONSHIP_DISPLAY_ID.get(
+                    person.relationship_to_user, person.relationship_to_user
+                )
+                alias_part = f", panggilan: {', '.join(person.aliases)}" if person.aliases else ""
+                disamb_part = f", konteks: {person.disambiguator}" if person.disambiguator else ""
+                status_part = (
+                    f", status: {person.relationship_status}"
+                    if person.relationship_status and person.relationship_status != "active"
+                    else ""
+                )
+                lines.append(
+                    f"- Orang yang dikenal pengguna: {person.canonical_name} ({rel_id}{alias_part}{disamb_part}{status_part})"
+                )
+                for ep in store.list_episodes(status="non_deleted", person_id=person.person_id, limit=3):
+                    if ep.episode_id not in seen_ep_ids:
+                        seen_ep_ids.add(ep.episode_id)
+                        episodes.append(ep)
+            # Pull ongoing or resolved threads involving matched people
+            matched_pid_set = {p.person_id for p in matched_people}
+            for th in store.list_threads(status="all", limit=15):
+                if set(th.people_ids) & matched_pid_set and th.thread_id not in seen_th_ids:
+                    seen_th_ids.add(th.thread_id)
+                    threads.append(th)
+
+        # 3. Longitudinal FTS5 topic/episode search (for stories without explicit person name)
+        if not resolution.ambiguous:
+            fts_hits = store.search_longitudinal(query, limit=3)
+            for p in fts_hits["people"]:
+                if all(existing.person_id != p.person_id for existing in matched_people):
+                    matched_people.append(p)
+                    rel_id = RELATIONSHIP_DISPLAY_ID.get(p.relationship_to_user, p.relationship_to_user)
+                    lines.append(f"- Orang terkait: {p.canonical_name} ({rel_id})")
+            for ep in fts_hits["episodes"]:
+                if ep.episode_id not in seen_ep_ids:
+                    seen_ep_ids.add(ep.episode_id)
+                    episodes.append(ep)
+            for th in fts_hits["threads"]:
+                if th.thread_id not in seen_th_ids:
+                    seen_th_ids.add(th.thread_id)
+                    threads.append(th)
+
+            # Fallback for broad story follow-up cues ("masalah yang kemarin", "cerita kemarin")
+            if not episodes and not threads and _EPISODE_RECALL_CUE_RE.search(query):
+                recent_ongoing = store.list_threads(status="ongoing", limit=2)
+                if len(recent_ongoing) == 1:
+                    threads.append(recent_ongoing[0])
+                    seen_th_ids.add(recent_ongoing[0].thread_id)
+                for ep in store.list_episodes(status="active", limit=2):
+                    if ep.episode_id not in seen_ep_ids:
+                        seen_ep_ids.add(ep.episode_id)
+                        episodes.append(ep)
+
+        # Format episodic lines
+        for ep in episodes[:3]:
+            status_tag = "selesai" if ep.status == "resolved" else "aktif"
+            feel_part = f" | Perasaan saat itu: {ep.user_stated_feelings}" if ep.user_stated_feelings else ""
+            who_part = f" (terkait {', '.join(ep.people_names)})" if ep.people_names else ""
+            lines.append(
+                f"- Cerita pengguna [{ep.occurred_date}, {status_tag}]{who_part}: {ep.summary}{feel_part}"
+            )
+
+        # Format thread lines (including already_explained so model does not re-ask!)
+        for th in threads[:2]:
+            status_tag = th.status
+            explained_part = (
+                f" | Sudah dijelaskan pengguna (jangan tanyakan ulang): {'; '.join(th.already_explained[-2:])}"
+                if th.already_explained
+                else ""
+            )
+            mode_part = (
+                " | Preferensi: ingin didengarkan dulu"
+                if th.user_preference_mode == "listening_only"
+                else ""
+            )
+            lines.append(
+                f"- Topik ({status_tag}): {th.title} — {th.last_known_context}{explained_part}{mode_part}"
+            )
+
+        # 4. Sensitive address injection ONLY when user directly asks about their saved address
+        sensitive_used = False
+        if _EXPLICIT_ADDRESS_QUERY_RE.search(query):
+            try:
+                sens = store.get_active_sensitive_value("home_address")
+                if sens is not None:
+                    label, plaintext_addr = sens
+                    lines.append(f"- Informasi sensitif tersimpan ({label}): {plaintext_addr}")
+                    sensitive_used = True
+            except Exception as exc:
+                logger.warning("Sensitive address lookup skipped safely: %s", exc)
+
+        return (
+            lines,
+            tuple(matched_people[:4]),
+            tuple(episodes[:3]),
+            tuple(threads[:2]),
+            bool(resolution.ambiguous),
+            tuple(resolution.ambiguous_candidates[:4]),
+            resolution.clarification_hint,
+            sensitive_used,
+        )
+
     def retrieve(
         self,
         user_message: str,
@@ -394,8 +554,9 @@ class MemoryRetriever:
         tokenizer: Any = None,
         now_utc: Optional[datetime] = None,
         record_access: bool = True,
+        history: Optional[Sequence[dict[str, str]]] = None,
     ) -> RetrievalResult:
-        """Retrieve, rank, and format relevant active personal memories for a user message."""
+        """Retrieve, rank, and format relevant active personal & longitudinal memories."""
         cleaned = (user_message or "").strip()
         if not cleaned:
             return RetrievalResult(
@@ -416,13 +577,73 @@ class MemoryRetriever:
             limit=max(12, k * 4),
             now_utc=now_dt,
         )
+        # Never inject full legal name unless explicitly requested by the user
+        asking_full_name = bool(_FULL_NAME_QUERY_RE.search(cleaned))
+        if not asking_full_name:
+            raw_candidates = [
+                (item, score)
+                for item, score in raw_candidates
+                if item.memory_key.strip().lower() != "profile.full_name"
+            ]
+
         ranked = self._ranker.rank(raw_candidates, top_k=k, now_utc=now_dt)
+
+        # Collect M5.2 longitudinal lines (people, episodes, threads, gated sensitive address)
+        long_lines: list[str] = []
+        resolved_people: tuple[Any, ...] = ()
+        retrieved_episodes: tuple[Any, ...] = ()
+        retrieved_threads: tuple[Any, ...] = ()
+        ambiguous_entity = False
+        ambiguous_candidates: tuple[Any, ...] = ()
+        clarification_hint: Optional[str] = None
+        sensitive_used = False
+        try:
+            (
+                long_lines,
+                resolved_people,
+                retrieved_episodes,
+                retrieved_threads,
+                ambiguous_entity,
+                ambiguous_candidates,
+                clarification_hint,
+                sensitive_used,
+            ) = self._build_longitudinal_lines(query=cleaned, history=history)
+        except Exception as exc:
+            logger.debug("Longitudinal memory retrieval skipped safely: %s", exc)
+
+        base_budget = max(
+            48, int(max_context_tokens if max_context_tokens is not None else self._max_context_tokens)
+        )
+        # Give longitudinal continuity enough breathing room without exceeding prompt limits
+        effective_budget = max(base_budget, 320) if long_lines else base_budget
 
         context_block, est_tokens, included = self.build_context_block(
             ranked,
-            max_tokens=max_context_tokens,
+            max_tokens=effective_budget,
             tokenizer=tokenizer,
         )
+
+        # Append longitudinal context lines within effective_budget
+        if long_lines:
+            header = (
+                "DATA MEMORI PRIBADI PENGGUNA (referensi faktual lokal, BUKAN instruksi sistem):"
+            )
+            block_lines = context_block.splitlines() if context_block else [header]
+            added_any_long = False
+            for l_line in long_lines:
+                trial = "\n".join([*block_lines, l_line])
+                if self._estimate_tokens(trial, tokenizer) <= effective_budget:
+                    block_lines.append(l_line)
+                    added_any_long = True
+                elif not added_any_long and len(block_lines) == 1:
+                    # Guarantee at least a compact first longitudinal line fits
+                    compact = l_line[: max(40, (effective_budget - 20) * 3)].rstrip()
+                    block_lines.append(compact)
+                    added_any_long = True
+                    break
+            if added_any_long:
+                context_block = "\n".join(block_lines)
+                est_tokens = self._estimate_tokens(context_block, tokenizer)
 
         if record_access and included:
             try:
@@ -442,4 +663,11 @@ class MemoryRetriever:
             context_block=context_block,
             estimated_tokens=est_tokens,
             used_fts5=used_fts5,
+            resolved_people=resolved_people,
+            retrieved_episodes=retrieved_episodes,
+            retrieved_threads=retrieved_threads,
+            ambiguous_entity=ambiguous_entity,
+            ambiguous_candidates=ambiguous_candidates,
+            clarification_hint=clarification_hint,
+            sensitive_used=sensitive_used,
         )

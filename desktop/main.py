@@ -65,6 +65,7 @@ from core.model_loader import (
 )
 from core.model_monitor import ModelMonitor
 from core.model_registry import ModelRegistry, ModelVersion
+from core.startup_manager import StartupManager, StartupResult
 from core.tool_orchestrator import ToolDefinition, ToolOrchestrator, ToolPolicy
 from desktop.ui.chat_panel import ChatPanel
 from desktop.ui.feedback_dialog import CorrectionDialog, ExperienceReviewDialog
@@ -103,7 +104,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "quantization": "Q4_K_M",
         "model_path": "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf",
         "enable_thinking": False,
-        "lazy_load": True,
+        "lazy_load": False,
+    },
+    "startup": {
+        "preload_on_launch": True,
+        "warmup_max_tokens": 8,
+        "dynamic_greeting_enabled": True,
+        "stale_thread_retire_days": 21,
     },
     "llama_cpp": {
         "binary_path": "tools/llama.cpp/llama-server.exe",
@@ -1225,6 +1232,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--skip-preload",
+        action="store_true",
+        help="Skip eager startup model preloading and start in lazy mode (testing/fallback).",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable debug logging.",
@@ -1310,9 +1322,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         ),
     )
     session_id = str(uuid.uuid4())
-    opening_greeting = greeting_engine.generate_greeting(session_id=session_id)
-    if opening_greeting.should_display and opening_greeting.message:
-        widget.chat_panel.set_adaptive_greeting(opening_greeting.message)
+    startup_cfg = (
+        config.get("startup", {})
+        if isinstance(config.get("startup"), dict)
+        else {}
+    )
+    preload_on_launch = bool(startup_cfg.get("preload_on_launch", True)) and (
+        not bool(args.skip_preload)
+    )
+    if not preload_on_launch:
+        opening_greeting = greeting_engine.generate_greeting(session_id=session_id)
+        if opening_greeting.should_display and opening_greeting.message:
+            widget.chat_panel.set_adaptive_greeting(opening_greeting.message)
 
     # Lazy local inference controller bound to active registered model (no eager GPU load)
     model_loader = get_shared_model_loader(config)
@@ -1464,34 +1485,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
     smoke_exit_code = [0]
+    startup_manager: Optional[StartupManager] = None
 
-    def _shutdown() -> None:
-        should_unload = (
-            engine.is_model_loaded
-            or model_loader.is_loaded
-            or llama_backend.server_manager.is_process_alive
-        )
-        controller.shutdown(timeout_ms=8000, unload_model=should_unload)
-        if should_unload:
-            reset_shared_model_loader()
-        if tray is not None:
-            tray.hide()
-        app.quit()
-
-    widget.close_requested.connect(_shutdown)
-    widget.show()
-    logger.info(
-        "CASSANDRA launched (mode=%s, always_on_top=%s, active_model=%s, backend=%s, model_loaded=%s).",
-        widget.mode.value,
-        widget.is_always_on_top,
-        engine.active_model_id,
-        engine.active_backend_name,
-        engine.is_model_loaded,
-    )
+    def _schedule_smoke_prompt() -> None:
+        if not args.smoke_prompt.strip():
+            return
+        smoke_prompt = args.smoke_prompt.strip()
+        QTimer.singleShot(250, lambda: widget.chat_panel.submit_text(smoke_prompt))
 
     if args.smoke_prompt.strip():
-        smoke_prompt = args.smoke_prompt.strip()
-
         def _on_smoke_done(result: object) -> None:
             if isinstance(result, InferenceResult):
                 logger.info(
@@ -1511,9 +1513,100 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         controller.turn_completed.connect(_on_smoke_done)
         controller.turn_failed.connect(_on_smoke_failed)
-        QTimer.singleShot(
-            400, lambda: widget.chat_panel.submit_text(smoke_prompt)
+
+    if preload_on_launch:
+        widget.show_startup_screen()
+        startup_manager = StartupManager(
+            engine=engine,
+            memory_manager=memory_manager,
+            greeting_engine=greeting_engine,
+            session_id=session_id,
+            config=config,
+            project_root=PROJECT_ROOT,
+            parent=widget,
         )
+
+        def _on_startup_stage(idx: int, total: int, code: str, msg: str) -> None:
+            widget.startup_screen.set_stage(idx, total, code, msg)
+
+        def _on_startup_ready(result: object) -> None:
+            if isinstance(result, StartupResult):
+                backend_lbl = (
+                    "llama.cpp CUDA"
+                    if result.runtime_backend == "llama.cpp"
+                    else result.runtime_backend
+                )
+                widget.chat_panel.set_model_loaded(
+                    True,
+                    detail=f"Siap · {result.model_id} aktif ({backend_lbl})",
+                )
+                if (
+                    result.greeting_result is not None
+                    and result.greeting_result.should_display
+                    and result.greeting_result.message
+                ):
+                    widget.chat_panel.set_adaptive_greeting(
+                        result.greeting_result.message
+                    )
+                    print(f"[STARTUP_GREETING] {result.greeting_result.message}")
+                print(
+                    f"[STARTUP_READY] total_ms={result.total_startup_ms:.1f} "
+                    f"warmup_ms={result.warmup_latency_ms:.1f} "
+                    f"offload={result.offloaded_layers}/{result.total_layers}"
+                )
+            widget.startup_screen.set_ready("CASSANDRA siap menemanimu.")
+            widget.show_chat_panel()
+            _schedule_smoke_prompt()
+
+        def _on_startup_failed(user_msg: str, category: str, diag: str) -> None:
+            widget.startup_screen.set_error(user_msg, category, diag)
+            if args.smoke_prompt.strip():
+                logger.error("Startup preload failed during smoke test: %s", user_msg)
+                smoke_exit_code[0] = 2
+                QTimer.singleShot(300, widget.close)
+
+        startup_manager.stage_changed.connect(
+            _on_startup_stage, Qt.ConnectionType.QueuedConnection
+        )
+        startup_manager.startup_succeeded.connect(
+            _on_startup_ready, Qt.ConnectionType.QueuedConnection
+        )
+        startup_manager.startup_failed.connect(
+            _on_startup_failed, Qt.ConnectionType.QueuedConnection
+        )
+        widget.startup_screen.retry_requested.connect(startup_manager.retry)
+
+    def _shutdown() -> None:
+        if startup_manager is not None:
+            startup_manager.cancel_and_cleanup(stop_runtime=False, timeout_s=5.0)
+        should_unload = (
+            engine.is_model_loaded
+            or model_loader.is_loaded
+            or llama_backend.server_manager.is_process_alive
+        )
+        controller.shutdown(timeout_ms=8000, unload_model=should_unload)
+        if should_unload:
+            reset_shared_model_loader()
+        if tray is not None:
+            tray.hide()
+        app.quit()
+
+    widget.close_requested.connect(_shutdown)
+    widget.show()
+    logger.info(
+        "CASSANDRA launched (mode=%s, always_on_top=%s, active_model=%s, backend=%s, preload=%s).",
+        widget.mode.value,
+        widget.is_always_on_top,
+        engine.active_model_id,
+        engine.active_backend_name,
+        preload_on_launch,
+    )
+
+    if startup_manager is not None:
+        # Start preload immediately after the first GUI paint frame renders
+        QTimer.singleShot(40, startup_manager.start)
+    else:
+        _schedule_smoke_prompt()
 
     if args.auto_close_ms and args.auto_close_ms > 0:
         logger.info("Scheduled auto-close smoke timer: %d ms.", args.auto_close_ms)

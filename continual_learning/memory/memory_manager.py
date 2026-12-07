@@ -31,7 +31,7 @@ from continual_learning.memory.memory_policy import (
 
 logger = logging.getLogger(__name__)
 
-CURRENT_MEMORY_SCHEMA_VERSION = 1
+CURRENT_MEMORY_SCHEMA_VERSION = 2
 
 _WS_RE = re.compile(r"\s+")
 
@@ -42,6 +42,7 @@ SETTING_ADAPTIVE_GREETING_ENABLED = "adaptive_greeting_enabled"
 SETTING_GREETING_COOLDOWN_MINUTES = "greeting_cooldown_minutes"
 SETTING_LAST_GREETING_AT = "last_greeting_at"
 SETTING_LAST_GREETING_MODE = "last_greeting_mode"
+SETTING_LAST_GREETING_TEXT = "last_greeting_text"
 
 
 class MemoryStoreError(RuntimeError):
@@ -163,10 +164,61 @@ def sqlite_supports_fts5(conn: sqlite3.Connection) -> bool:
         return False
 
 
-def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
-    """Apply non-destructive M4.2 Personal Memory tables, indexes, and FTS5 table.
+def verify_database_integrity(db_path: Path | str) -> tuple[bool, str]:
+    """Run SQLite PRAGMA integrity_check and return ``(ok, detail)``."""
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    try:
+        rows = conn.execute("PRAGMA integrity_check;").fetchall()
+        vals = [str(r[0]) for r in rows] if rows else ["unknown"]
+        ok = len(vals) == 1 and vals[0].strip().lower() == "ok"
+        return ok, "; ".join(vals[:5])
+    except sqlite3.Error as exc:
+        return False, str(exc)
+    finally:
+        conn.close()
 
-    Returns True if FTS5 table is active, False if running in fallback mode.
+
+def create_verified_db_backup(
+    db_path: Path | str,
+    *,
+    tag: str = "pre_m52_v2",
+    backup_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Create a consistent SQLite backup via the online backup API and verify integrity."""
+    src = Path(db_path)
+    if not src.is_file() or src.stat().st_size == 0:
+        return None
+    target_dir = backup_dir or (src.parent / "backups")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    dst = target_dir / f"{src.stem}_{tag}_{stamp}.db"
+
+    src_conn = sqlite3.connect(str(src), timeout=10.0)
+    dst_conn = sqlite3.connect(str(dst), timeout=10.0)
+    try:
+        src_conn.backup(dst_conn)
+        dst_conn.commit()
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+    ok, detail = verify_database_integrity(dst)
+    if not ok:
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise MemoryStoreError(
+            f"Backup database sebelum migrasi gagal verifikasi integritas: {detail}"
+        )
+    logger.info("Verified pre-migration SQLite backup created at %s", dst.name)
+    return dst
+
+
+def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
+    """Apply non-destructive M4.2 (v1) & M5.2 Longitudinal Memory (v2) SQLite migrations.
+
+    Returns True if FTS5 tables are active, False if running in fallback mode.
     """
     conn.execute(
         """
@@ -181,8 +233,10 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
     ).fetchone()
     mem_ver = int(row[0]) if row is not None else 0
 
+    fts5_supported = sqlite_supports_fts5(conn)
     fts5_ready = False
-    if mem_ver < CURRENT_MEMORY_SCHEMA_VERSION:
+
+    if mem_ver < 1:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS memory_items (
@@ -331,7 +385,7 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
             """
         )
 
-        if sqlite_supports_fts5(conn):
+        if fts5_supported:
             try:
                 conn.execute(
                     """
@@ -352,7 +406,7 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
 
         conn.execute(
             "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
-            (CURRENT_MEMORY_SCHEMA_VERSION, utc_now_iso()),
+            (1, utc_now_iso()),
         )
         logger.info(
             "Applied non-destructive M4.2 Personal Memory SQLite migration v1 (fts5=%s).",
@@ -363,6 +417,154 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
             "SELECT name FROM sqlite_master WHERE type='table' AND name='memory_items_fts'"
         ).fetchone()
         fts5_ready = row_fts is not None
+
+    if mem_ver < 2:
+        # M5.2 Longitudinal Personal Memory tables (strictly additive, non-destructive)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_people (
+                person_id TEXT PRIMARY KEY,
+                canonical_name TEXT NOT NULL,
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                relationship_to_user TEXT NOT NULL DEFAULT 'acquaintance',
+                relationship_status TEXT NOT NULL DEFAULT 'active',
+                relationship_history_json TEXT NOT NULL DEFAULT '[]',
+                relevant_context_json TEXT NOT NULL DEFAULT '[]',
+                disambiguator TEXT,
+                first_mentioned_at TEXT NOT NULL,
+                last_mentioned_at TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.80 CHECK(confidence >= 0.0 AND confidence <= 1.0),
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK(status IN ('active', 'archived', 'merged', 'deleted')),
+                merged_into_person_id TEXT,
+                source_request_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_people_name ON memory_people (canonical_name)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_people_rel_status ON memory_people (relationship_to_user, status)"
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_episodes (
+                episode_id TEXT PRIMARY KEY,
+                occurred_date TEXT NOT NULL,
+                topic TEXT NOT NULL DEFAULT 'general',
+                summary TEXT NOT NULL,
+                user_stated_feelings TEXT,
+                user_intent TEXT,
+                unresolved_context TEXT,
+                importance TEXT NOT NULL DEFAULT 'medium'
+                    CHECK(importance IN ('low', 'medium', 'high')),
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK(status IN ('active', 'resolved', 'archived', 'deleted')),
+                source_request_id TEXT,
+                confidence REAL NOT NULL DEFAULT 0.80 CHECK(confidence >= 0.0 AND confidence <= 1.0),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_episodes_date ON memory_episodes (occurred_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_episodes_topic_status ON memory_episodes (topic, status)"
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_episode_people (
+                episode_id TEXT NOT NULL,
+                person_id TEXT NOT NULL,
+                role_in_episode TEXT NOT NULL DEFAULT 'mentioned',
+                PRIMARY KEY (episode_id, person_id),
+                FOREIGN KEY (episode_id) REFERENCES memory_episodes(episode_id) ON DELETE CASCADE,
+                FOREIGN KEY (person_id) REFERENCES memory_people(person_id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_ep_people_person ON memory_episode_people (person_id)"
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_threads (
+                thread_id TEXT PRIMARY KEY,
+                topic TEXT NOT NULL DEFAULT 'general',
+                title TEXT NOT NULL,
+                people_ids_json TEXT NOT NULL DEFAULT '[]',
+                last_known_context TEXT NOT NULL,
+                already_explained_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'ongoing'
+                    CHECK(status IN ('ongoing', 'resolved', 'historical', 'archived', 'deleted')),
+                user_preference_mode TEXT NOT NULL DEFAULT 'unspecified',
+                sensitive_for_greeting INTEGER NOT NULL DEFAULT 0,
+                first_discussed_at TEXT NOT NULL,
+                last_discussed_at TEXT NOT NULL,
+                source_request_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_threads_status_last ON memory_threads (status, last_discussed_at)"
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_sensitive_records (
+                record_id TEXT PRIMARY KEY,
+                record_type TEXT NOT NULL
+                    CHECK(record_type IN ('home_address', 'precise_location', 'phone_number', 'personal_note')),
+                label TEXT NOT NULL,
+                encrypted_value TEXT NOT NULL,
+                encryption_scheme TEXT NOT NULL DEFAULT 'windows_dpapi_v1',
+                explicit_user_request INTEGER NOT NULL DEFAULT 1,
+                source_request_id TEXT,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK(status IN ('active', 'deleted')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_sensitive_type_status ON memory_sensitive_records (record_type, status)"
+        )
+
+        if fts5_supported:
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memory_longitudinal_fts
+                    USING fts5(
+                        entity_id UNINDEXED,
+                        entity_type UNINDEXED,
+                        title,
+                        body,
+                        tokenize='unicode61 remove_diacritics 2'
+                    )
+                    """
+                )
+            except sqlite3.OperationalError as exc:
+                logger.warning("Longitudinal FTS5 virtual table unavailable: %s", exc)
+
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (2, utc_now_iso()),
+        )
+        logger.info(
+            "Applied non-destructive M5.2 Longitudinal Personal Memory SQLite migration v2."
+        )
 
     return fts5_ready
 
@@ -387,6 +589,8 @@ class MemoryManager:
         self._adaptive_greeting_default = bool(adaptive_greeting_enabled_default)
         self._greeting_cooldown_default = max(0, int(greeting_cooldown_minutes_default))
         self._fts5_available = False
+        self._last_migration_backup_path: Optional[Path] = None
+        self._longitudinal: Optional[Any] = None
         self._initialize()
 
     @property
@@ -400,6 +604,21 @@ class MemoryManager:
     @property
     def fts5_available(self) -> bool:
         return self._fts5_available
+
+    @property
+    def last_migration_backup_path(self) -> Optional[Path]:
+        return self._last_migration_backup_path
+
+    @property
+    def longitudinal(self) -> Any:
+        """Return the attached LongitudinalMemoryStore sharing this SQLite database."""
+        if self._longitudinal is None:
+            from continual_learning.memory.longitudinal_memory import (
+                LongitudinalMemoryStore,
+            )
+
+            self._longitudinal = LongitudinalMemoryStore(self)
+        return self._longitudinal
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -415,7 +634,33 @@ class MemoryManager:
         finally:
             conn.close()
 
+    def _needs_upgrade_backup(self) -> bool:
+        """Return True when an existing non-empty DB is below CURRENT_MEMORY_SCHEMA_VERSION."""
+        if not self._db_path.is_file() or self._db_path.stat().st_size == 0:
+            return False
+        conn = sqlite3.connect(str(self._db_path), timeout=10.0)
+        try:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='memory_schema_migrations'"
+            ).fetchone()
+            if tbl is None:
+                # Existing pre-memory DB (e.g. M3/M4 DB) about to receive memory tables
+                return True
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM memory_schema_migrations"
+            ).fetchone()
+            cur_v = int(row[0]) if row is not None else 0
+            return cur_v < CURRENT_MEMORY_SCHEMA_VERSION
+        except sqlite3.Error:
+            return False
+        finally:
+            conn.close()
+
     def _initialize(self) -> None:
+        if self._needs_upgrade_backup():
+            self._last_migration_backup_path = create_verified_db_backup(
+                self._db_path, tag="pre_m52_v2"
+            )
         with self._transaction() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             self._fts5_available = apply_memory_migrations(conn)
@@ -525,10 +770,20 @@ class MemoryManager:
             self.get_setting(SETTING_LAST_GREETING_MODE),
         )
 
-    def record_greeting_shown(self, mode: str, timestamp: Optional[str] = None) -> None:
+    def get_last_greeting_text(self) -> Optional[str]:
+        return self.get_setting(SETTING_LAST_GREETING_TEXT)
+
+    def record_greeting_shown(
+        self,
+        mode: str,
+        timestamp: Optional[str] = None,
+        message: Optional[str] = None,
+    ) -> None:
         ts = timestamp or utc_now_iso()
         self.set_setting(SETTING_LAST_GREETING_AT, ts)
         self.set_setting(SETTING_LAST_GREETING_MODE, mode)
+        if message is not None and str(message).strip():
+            self.set_setting(SETTING_LAST_GREETING_TEXT, str(message).strip()[:320])
 
     # ------------------------------------------------------------------
     # Internal helpers (row mapping, FTS5 sync, audit history)
@@ -1175,11 +1430,23 @@ class MemoryManager:
             conn.execute("DELETE FROM memory_history")
             conn.execute("DELETE FROM memory_access_logs")
             conn.execute("DELETE FROM conversation_summaries")
-            if self._fts5_available:
+            for tbl in (
+                "memory_episode_people",
+                "memory_episodes",
+                "memory_threads",
+                "memory_people",
+                "memory_sensitive_records",
+            ):
                 try:
-                    conn.execute("DELETE FROM memory_items_fts")
+                    conn.execute(f"DELETE FROM {tbl}")
                 except sqlite3.Error:
                     pass
+            if self._fts5_available:
+                for fts_tbl in ("memory_items_fts", "memory_longitudinal_fts"):
+                    try:
+                        conn.execute(f"DELETE FROM {fts_tbl}")
+                    except sqlite3.Error:
+                        pass
         logger.info("Cleared %d personal memory items at user request.", count)
         return count
 
@@ -1399,11 +1666,34 @@ class MemoryManager:
             status="all" if include_archived else MemoryStatus.ACTIVE.value,
             limit=1000,
         )
+        longitudinal_payload: dict[str, Any] = {}
+        try:
+            store = self.longitudinal
+            status_filter = "all" if include_archived else "active"
+            people = store.list_people(status=status_filter, limit=500)
+            episodes = store.list_episodes(status=status_filter, limit=500)
+            threads = store.list_threads(
+                status="all" if include_archived else "ongoing",
+                limit=200,
+            )
+            sensitive_meta = store.list_sensitive_records(include_deleted=False)
+            longitudinal_payload = {
+                "people": [asdict(p) for p in people],
+                "episodes": [asdict(ep) for ep in episodes],
+                "threads": [asdict(th) for th in threads],
+                # Plaintext sensitive records are NEVER written to JSON export.
+                "sensitive_record_count": len(sensitive_meta),
+                "sensitive_records_masked": [asdict(s) for s in sensitive_meta],
+            }
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            logger.debug("Longitudinal export section skipped: %s", exc)
+
         payload = {
             "exported_at": utc_now_iso(),
             "privacy_notice": (
                 "Data memori pribadi lokal CASSANDRA. Jangan unggah ke layanan "
-                "eksternal tanpa peninjauan pribadi."
+                "eksternal tanpa peninjauan pribadi. Informasi sensitif terenkripsi "
+                "tidak diekspor dalam bentuk teks biasa."
             ),
             "settings": {
                 "auto_memory_enabled": self.is_auto_memory_enabled(),
@@ -1413,6 +1703,7 @@ class MemoryManager:
             },
             "count": len(items),
             "memories": [asdict(item) for item in items],
+            "longitudinal": longitudinal_payload,
         }
         target.write_text(
             json.dumps(payload, indent=2, ensure_ascii=False),

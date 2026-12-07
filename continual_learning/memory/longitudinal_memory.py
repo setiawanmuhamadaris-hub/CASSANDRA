@@ -1,0 +1,2423 @@
+"""Longitudinal Personal Memory Store for CASSANDRA (M5.2).
+
+Extends the local-first SQLite memory subsystem (``data/cassandra.db``) with
+structured, relational, and privacy-tiered memory tables while preserving 100%
+of existing M4.2 ``memory_items`` data:
+
+1. Structured Profile Identity & Communication Preferences
+   - Clean separation of ``profile.full_name`` vs ``profile.preferred_name``
+   - Addressing helpers that NEVER default to a user's full legal name
+   - Flexible pronoun/register style support (``aku-kamu``, ``gue-lo``,
+     ``saya-Anda``, ``name_based``, ``neutral``, ``auto_mirror``)
+
+2. People & Relationship Memory (``memory_people``)
+   - Canonical names, nicknames/aliases, relationship roles, status,
+     relationship transition history (e.g. ``partner`` -> ``ex_partner``),
+     same-name disambiguators, and safe duplicate merging
+   - Reference resolution for names, aliases, relationship labels, and pronouns
+     (``"dia"``, ``"orang itu"``) with explicit ambiguity detection
+
+3. Episodic Memory (``memory_episodes`` + ``memory_episode_people``)
+   - Concise structured summaries of user-shared stories, episode-scoped
+     explicit feelings (never permanent psychological traits), unresolved
+     context, story corrections, and resolution tracking
+
+4. Ongoing Conversation Threads (``memory_threads``)
+   - Cross-session continuity with ``already_explained`` tracking (prevents
+     repeating answered questions), greeting-safety filtering, resolution
+     archival, and stale-thread retirement to searchable ``historical`` status
+
+5. Sensitive Memory & Address Protection (``memory_sensitive_records``)
+   - Explicit-request-only storage for home addresses / precise locations
+   - OS-backed Windows DPAPI encryption at rest (fail-closed; never plaintext)
+   - Strict policy block against passwords, PINs, API keys, financial secrets,
+     and third-party PII
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Any, Optional, Sequence
+
+from continual_learning.memory.memory_policy import (
+    MemoryCategory,
+    MemoryPolicy,
+    MemoryStatus,
+)
+from continual_learning.memory.sensitive_crypto import (
+    LocalSensitiveVault,
+    SensitiveCryptoUnavailableError,
+)
+
+if TYPE_CHECKING:
+    from continual_learning.memory.memory_manager import MemoryManager
+
+logger = logging.getLogger(__name__)
+
+_WS_RE = re.compile(r"\s+")
+_TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]+")
+
+VALID_RELATIONSHIPS: frozenset[str] = frozenset(
+    {
+        "partner",
+        "ex_partner",
+        "mother",
+        "father",
+        "parent",
+        "sibling",
+        "family",
+        "best_friend",
+        "friend",
+        "classmate",
+        "colleague",
+        "lecturer",
+        "mentor",
+        "acquaintance",
+        "other",
+    }
+)
+
+VALID_PRONOUN_STYLES: frozenset[str] = frozenset(
+    {
+        "aku-kamu",
+        "gue-lo",
+        "saya-Anda",
+        "name_based",
+        "neutral",
+        "auto_mirror",
+    }
+)
+
+VALID_SENSITIVE_RECORD_TYPES: frozenset[str] = frozenset(
+    {
+        "home_address",
+        "precise_location",
+        "phone_number",
+        "personal_note",
+    }
+)
+
+# Topics that must NEVER be surfaced proactively in a session-opening greeting
+GREETING_SENSITIVE_TOPICS: frozenset[str] = frozenset(
+    {
+        "relationship_conflict",
+        "conflict",
+        "breakup",
+        "ex_partner",
+        "family_conflict",
+        "health",
+        "medical",
+        "private_address",
+        "sensitive",
+        "grief",
+    }
+)
+
+_GREETING_SENSITIVE_TEXT_RE = re.compile(
+    r"\b(mantan|ex[\s_-]?partner|putus|bertengkar|berantem|debat|konflik|cekcok"
+    r"|marahan|sakit\s+keras|alamat\s+rumah|jl\.|jalan\s+\w+\s+no\.?)\b",
+    re.IGNORECASE,
+)
+
+# Third-party PII guard (addresses, phone numbers) so third-party context stays minimal
+_THIRD_PARTY_PII_RE = re.compile(
+    r"(\b(?:jl\.?|jalan)\s+[A-Za-z0-9.\- ]{3,}\s*(?:no\.?\s*\d+|rt\s*\d+|rw\s*\d+)\b"
+    r"|\b(?:\+62|62|0)8\d{7,12}\b"
+    r"|\b\d{3}[-.\s]\d{3,4}[-.\s]\d{4}\b)",
+    re.IGNORECASE,
+)
+
+# Relationship transition pairs that represent the SAME person evolving over time
+_COMPATIBLE_TRANSITIONS: set[tuple[str, str]] = {
+    ("partner", "ex_partner"),
+    ("ex_partner", "partner"),
+    ("friend", "partner"),
+    ("friend", "best_friend"),
+    ("friend", "ex_partner"),
+    ("best_friend", "partner"),
+    ("best_friend", "friend"),
+    ("classmate", "friend"),
+    ("classmate", "best_friend"),
+    ("classmate", "partner"),
+    ("colleague", "friend"),
+    ("colleague", "partner"),
+    ("acquaintance", "friend"),
+    ("acquaintance", "classmate"),
+    ("acquaintance", "colleague"),
+    ("acquaintance", "partner"),
+    ("other", "friend"),
+    ("other", "partner"),
+    ("other", "ex_partner"),
+    ("other", "classmate"),
+    ("other", "colleague"),
+    ("other", "family"),
+}
+
+# Indonesian & English relationship label lookup map
+_RELATIONSHIP_QUERY_MAP: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (
+        re.compile(r"\b(mantan(?:\s+pacar)?(?:ku|saya)?|ex(?:\s+partner|\s+girlfriend|\s+boyfriend)?)\b", re.IGNORECASE),
+        ("ex_partner",),
+    ),
+    (
+        re.compile(r"\b(pacar(?:ku|saya)?|pasangan(?:ku|saya)?|cewekku|cowokku|my\s+(?:partner|girlfriend|boyfriend))\b", re.IGNORECASE),
+        ("partner",),
+    ),
+    (
+        re.compile(r"\b(ibu(?:ku|saya)?|mama(?:ku|saya)?|bunda(?:ku)?|my\s+mom|my\s+mother)\b", re.IGNORECASE),
+        ("mother", "parent"),
+    ),
+    (
+        re.compile(r"\b(ayah(?:ku|saya)?|bapak(?:ku|saya)?|papa(?:ku|saya)?|my\s+dad|my\s+father)\b", re.IGNORECASE),
+        ("father", "parent"),
+    ),
+    (
+        re.compile(r"\b(orang\s+tua(?:ku|saya)?|ortu(?:ku)?|my\s+parents?)\b", re.IGNORECASE),
+        ("parent", "mother", "father"),
+    ),
+    (
+        re.compile(r"\b(kakak(?:ku|saya)?|adik(?:ku|saya)?|adek(?:ku)?|saudara(?:ku)?|my\s+(?:brother|sister|sibling))\b", re.IGNORECASE),
+        ("sibling",),
+    ),
+    (
+        re.compile(r"\b(sahabat(?:ku|saya)?|best\s+friend)\b", re.IGNORECASE),
+        ("best_friend", "friend"),
+    ),
+    (
+        re.compile(r"\b(teman\s+(?:kampus|kuliah|sekelas|kelas)(?:ku|saya)?|classmate)\b", re.IGNORECASE),
+        ("classmate",),
+    ),
+    (
+        re.compile(r"\b(rekan\s+kerja(?:ku|saya)?|teman\s+(?:kerja|kantor)(?:ku|saya)?|colleague|coworker)\b", re.IGNORECASE),
+        ("colleague",),
+    ),
+    (
+        re.compile(r"\b(dosen(?:ku|saya)?|lecturer|professor)\b", re.IGNORECASE),
+        ("lecturer",),
+    ),
+    (
+        re.compile(r"\b(mentor(?:ku|saya)?)\b", re.IGNORECASE),
+        ("mentor",),
+    ),
+    (
+        re.compile(r"\b(teman(?:ku|saya)?|temen(?:ku|gue)?|my\s+friend)\b", re.IGNORECASE),
+        ("friend", "best_friend", "classmate"),
+    ),
+)
+
+_PRONOUN_REF_RE = re.compile(
+    r"\b(dia|beliau|orang\s+itu|si\s+dia|doi|mereka|him|her|them)\b",
+    re.IGNORECASE,
+)
+
+RELATIONSHIP_DISPLAY_ID: dict[str, str] = {
+    "partner": "Pasangan / Pacar",
+    "ex_partner": "Mantan Pasangan",
+    "mother": "Ibu",
+    "father": "Ayah",
+    "parent": "Orang Tua",
+    "sibling": "Saudara",
+    "family": "Keluarga",
+    "best_friend": "Sahabat",
+    "friend": "Teman",
+    "classmate": "Teman Kampus / Kuliah",
+    "colleague": "Rekan Kerja",
+    "lecturer": "Dosen",
+    "mentor": "Mentor",
+    "acquaintance": "Kenalan",
+    "other": "Lainnya",
+}
+
+
+def _utc_now_iso(now_utc: Optional[datetime] = None) -> str:
+    dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+    return dt.isoformat(timespec="microseconds")
+
+
+def _clean_text(text: Optional[str], max_len: int = 360) -> str:
+    cleaned = _WS_RE.sub(" ", (text or "").strip())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def _norm_key(text: Optional[str]) -> str:
+    return _WS_RE.sub(" ", (text or "").strip().lower())
+
+
+def _safe_json_list(raw: Any) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, list) else []
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+
+
+_FTS_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "yang", "dan", "atau", "di", "ke", "dari", "untuk", "dengan", "pada",
+        "ini", "itu", "ada", "aku", "saya", "kamu", "kita", "mereka", "dia",
+        "tadi", "hari", "baru", "saja", "aja", "lagi", "sudah", "udah", "belum",
+        "juga", "tapi", "tetapi", "karena", "jadi", "kalau", "jika", "sama",
+        "bisa", "mau", "ingin", "apa", "siapa", "mana", "kapan", "kenapa",
+        "tolong", "coba", "dong", "nih", "ya", "yah", "kok", "banget", "sih",
+        "the", "and", "for", "with", "that", "this", "what", "how", "are", "you",
+    }
+)
+
+
+def _tokenize_fts(query: str) -> list[str]:
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for tok in _TOKEN_RE.findall((query or "").lower()):
+        if len(tok) >= 3 and tok not in _FTS_STOPWORDS and tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    return tokens
+
+
+@dataclass(frozen=True)
+class PersonRecord:
+    """A person mentioned by the user and their evolving relationship."""
+
+    person_id: str
+    canonical_name: str
+    aliases: tuple[str, ...]
+    relationship_to_user: str
+    relationship_status: str
+    relationship_history: tuple[dict[str, Any], ...]
+    relevant_context: tuple[str, ...]
+    disambiguator: Optional[str]
+    first_mentioned_at: str
+    last_mentioned_at: str
+    confidence: float
+    status: str
+    merged_into_person_id: Optional[str]
+    source_request_id: Optional[str]
+    created_at: str
+    updated_at: str
+
+    @property
+    def display_label(self) -> str:
+        rel = RELATIONSHIP_DISPLAY_ID.get(self.relationship_to_user, self.relationship_to_user)
+        if self.disambiguator and self.disambiguator.strip().lower() not in rel.lower():
+            return f"{self.canonical_name} ({rel} — {self.disambiguator})"
+        return f"{self.canonical_name} ({rel})"
+
+
+@dataclass(frozen=True)
+class EpisodeRecord:
+    """A structured episodic summary of an important user-shared story."""
+
+    episode_id: str
+    occurred_date: str
+    topic: str
+    summary: str
+    user_stated_feelings: Optional[str]
+    user_intent: Optional[str]
+    unresolved_context: Optional[str]
+    importance: str
+    status: str
+    people_ids: tuple[str, ...]
+    people_names: tuple[str, ...]
+    source_request_id: Optional[str]
+    confidence: float
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ThreadRecord:
+    """A persistent cross-session conversation thread."""
+
+    thread_id: str
+    topic: str
+    title: str
+    people_ids: tuple[str, ...]
+    last_known_context: str
+    already_explained: tuple[str, ...]
+    status: str
+    user_preference_mode: str
+    sensitive_for_greeting: bool
+    first_discussed_at: str
+    last_discussed_at: str
+    source_request_id: Optional[str]
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class SensitiveRecordMeta:
+    """Metadata-only view of an encrypted sensitive record (never contains plaintext)."""
+
+    record_id: str
+    record_type: str
+    label: str
+    encryption_scheme: str
+    masked_preview: str
+    explicit_user_request: bool
+    source_request_id: Optional[str]
+    status: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class EntityResolutionResult:
+    """Outcome of resolving person references (names, aliases, relationships, pronouns)."""
+
+    matched_people: tuple[PersonRecord, ...] = ()
+    ambiguous: bool = False
+    ambiguous_candidates: tuple[PersonRecord, ...] = ()
+    resolution_method: str = "none"
+    clarification_hint: Optional[str] = None
+
+
+class LongitudinalMemoryStore:
+    """Manages M5.2 longitudinal personal memory tables inside ``MemoryManager``'s DB."""
+
+    def __init__(
+        self,
+        memory_manager: "MemoryManager",
+        vault: Optional[LocalSensitiveVault] = None,
+    ) -> None:
+        self._mm = memory_manager
+        self._vault = vault or LocalSensitiveVault()
+
+    @property
+    def policy(self) -> MemoryPolicy:
+        return self._mm.policy
+
+    @property
+    def vault(self) -> LocalSensitiveVault:
+        return self._vault
+
+    # ------------------------------------------------------------------
+    # 1. Structured Profile Identity & Communication Preferences
+    # ------------------------------------------------------------------
+
+    def get_preferred_addressing_name(self) -> Optional[str]:
+        """Return ONLY the user's preferred/calling name — NEVER full legal name."""
+        items = self._mm.list_memories(
+            category=MemoryCategory.PROFILE.value,
+            status=MemoryStatus.ACTIVE.value,
+            limit=40,
+        )
+        by_key = {item.memory_key.strip().lower(): item.memory_value.strip() for item in items}
+
+        for key in ("profile.preferred_name", "profile.nickname"):
+            val = by_key.get(key, "").strip()
+            if val:
+                return val
+
+        # Backward compatibility with M4.2 single-word profile.name
+        legacy_name = by_key.get("profile.name", "").strip()
+        if legacy_name:
+            # Never greet with a 3+ word full legal name if preferred_name wasn't given
+            full_name = by_key.get("profile.full_name", "").strip()
+            if full_name and legacy_name.lower() == full_name.lower() and len(legacy_name.split()) >= 2:
+                return None
+            if len(legacy_name.split()) >= 3:
+                return None
+            return legacy_name
+        return None
+
+    def get_full_name(self) -> Optional[str]:
+        """Return stored full legal name when explicitly requested by user."""
+        items = self._mm.list_memories(
+            category=MemoryCategory.PROFILE.value,
+            status=MemoryStatus.ACTIVE.value,
+            limit=40,
+        )
+        by_key = {item.memory_key.strip().lower(): item.memory_value.strip() for item in items}
+        full_name = by_key.get("profile.full_name", "").strip()
+        if full_name:
+            return full_name
+        legacy_name = by_key.get("profile.name", "").strip()
+        if legacy_name and len(legacy_name.split()) >= 2:
+            return legacy_name
+        return None
+
+    def set_preferred_name(
+        self,
+        preferred_name: str,
+        *,
+        source_request_id: Optional[str] = None,
+        confidence: float = 0.96,
+        source_utterance: Optional[str] = None,
+        allow_user_manual_edit: bool = False,
+    ) -> Any:
+        """Persist preferred addressing name immediately (superseding old value)."""
+        from continual_learning.memory.memory_manager import MemoryCandidate
+
+        cleaned = _clean_text(preferred_name, max_len=60)
+        cand = MemoryCandidate(
+            category=MemoryCategory.PROFILE.value,
+            memory_key="profile.preferred_name",
+            memory_value=cleaned,
+            confidence=confidence,
+            importance=0.95,
+            source_request_id=source_request_id,
+            extraction_method="user_manual" if allow_user_manual_edit else "rule_structured",
+            source_utterance=source_utterance,
+        )
+        outcome = self._mm.save_candidate(cand, allow_user_manual_edit=allow_user_manual_edit)
+        # Keep legacy profile.name synchronized only when it isn't holding a multi-word legal name
+        if outcome.action in ("saved", "updated", "duplicate"):
+            existing_items = self._mm.list_memories(
+                category=MemoryCategory.PROFILE.value,
+                status=MemoryStatus.ACTIVE.value,
+                limit=40,
+            )
+            by_key = {i.memory_key.strip().lower(): i.memory_value.strip() for i in existing_items}
+            legacy = by_key.get("profile.name", "")
+            if not legacy or len(legacy.split()) <= 2:
+                self._mm.save_candidate(
+                    MemoryCandidate(
+                        category=MemoryCategory.PROFILE.value,
+                        memory_key="profile.name",
+                        memory_value=cleaned,
+                        confidence=confidence,
+                        importance=0.90,
+                        source_request_id=source_request_id,
+                        extraction_method="user_manual" if allow_user_manual_edit else "rule_structured",
+                        source_utterance=source_utterance,
+                    ),
+                    allow_user_manual_edit=allow_user_manual_edit,
+                )
+        return outcome
+
+    def set_full_name(
+        self,
+        full_name: str,
+        *,
+        source_request_id: Optional[str] = None,
+        confidence: float = 0.96,
+        source_utterance: Optional[str] = None,
+        allow_user_manual_edit: bool = False,
+    ) -> Any:
+        """Persist user's full name separately from preferred addressing name."""
+        from continual_learning.memory.memory_manager import MemoryCandidate
+
+        cleaned = _clean_text(full_name, max_len=120)
+        return self._mm.save_candidate(
+            MemoryCandidate(
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.full_name",
+                memory_value=cleaned,
+                confidence=confidence,
+                importance=0.88,
+                source_request_id=source_request_id,
+                extraction_method="user_manual" if allow_user_manual_edit else "rule_structured",
+                source_utterance=source_utterance,
+            ),
+            allow_user_manual_edit=allow_user_manual_edit,
+        )
+
+    def get_pronoun_style(self) -> str:
+        """Return user's explicit pronoun/register preference or ``auto_mirror``."""
+        items = self._mm.list_memories(
+            category=MemoryCategory.PREFERENCE.value,
+            status=MemoryStatus.ACTIVE.value,
+            limit=40,
+        )
+        for item in items:
+            if item.memory_key.strip().lower() == "preference.pronoun_style":
+                val = item.memory_value.strip()
+                if val in VALID_PRONOUN_STYLES:
+                    return val
+                low = val.lower()
+                if "gue" in low or "lo" in low or "lu" in low:
+                    return "gue-lo"
+                if "saya" in low or "anda" in low or "formal" in low:
+                    return "saya-Anda"
+                if "aku" in low or "kamu" in low:
+                    return "aku-kamu"
+                if "nama" in low or "name" in low:
+                    return "name_based"
+                if "netral" in low or "neutral" in low:
+                    return "neutral"
+        return "auto_mirror"
+
+    def get_communication_preferences(self) -> dict[str, str]:
+        """Return active communication & topic preferences as a clean dict."""
+        items = self._mm.list_memories(
+            category=MemoryCategory.PREFERENCE.value,
+            status=MemoryStatus.ACTIVE.value,
+            limit=50,
+        )
+        prefs: dict[str, str] = {}
+        for item in items:
+            prefs[item.memory_key.strip().lower()] = item.memory_value.strip()
+        return prefs
+
+    # ------------------------------------------------------------------
+    # Internal FTS5 sync helpers
+    # ------------------------------------------------------------------
+
+    def _sync_fts(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        entity_id: str,
+        entity_type: str,
+        title: str,
+        body: str,
+        is_searchable: bool,
+    ) -> None:
+        if not self._mm.fts5_available:
+            return
+        try:
+            conn.execute(
+                "DELETE FROM memory_longitudinal_fts WHERE entity_id = ? AND entity_type = ?",
+                (entity_id, entity_type),
+            )
+            if is_searchable:
+                conn.execute(
+                    """
+                    INSERT INTO memory_longitudinal_fts (entity_id, entity_type, title, body)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (entity_id, entity_type, title, body),
+                )
+        except sqlite3.Error as exc:
+            logger.debug("Longitudinal FTS5 sync skipped (%s).", exc)
+
+    # ------------------------------------------------------------------
+    # 2. People & Relationship Memory
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_person(row: sqlite3.Row) -> PersonRecord:
+        aliases = tuple(str(x) for x in _safe_json_list(row["aliases_json"]) if str(x).strip())
+        history = tuple(
+            x for x in _safe_json_list(row["relationship_history_json"]) if isinstance(x, dict)
+        )
+        context = tuple(
+            str(x) for x in _safe_json_list(row["relevant_context_json"]) if str(x).strip()
+        )
+        return PersonRecord(
+            person_id=str(row["person_id"]),
+            canonical_name=str(row["canonical_name"]),
+            aliases=aliases,
+            relationship_to_user=str(row["relationship_to_user"]),
+            relationship_status=str(row["relationship_status"]),
+            relationship_history=history,
+            relevant_context=context,
+            disambiguator=row["disambiguator"],
+            first_mentioned_at=str(row["first_mentioned_at"]),
+            last_mentioned_at=str(row["last_mentioned_at"]),
+            confidence=float(row["confidence"]),
+            status=str(row["status"]),
+            merged_into_person_id=row["merged_into_person_id"],
+            source_request_id=row["source_request_id"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _sanitize_third_party_note(self, note: Optional[str]) -> Optional[str]:
+        cleaned = _clean_text(note, max_len=200)
+        if not cleaned:
+            return None
+        if self.policy.contains_sensitive_or_prohibited_content(cleaned) is not None:
+            return None
+        if _THIRD_PARTY_PII_RE.search(cleaned):
+            return None
+        return cleaned
+
+    def _index_person_row(self, conn: sqlite3.Connection, person: PersonRecord) -> None:
+        title = " ".join(
+            part
+            for part in (
+                person.canonical_name,
+                " ".join(person.aliases),
+                person.disambiguator or "",
+            )
+            if part
+        )
+        body = " ".join(
+            part
+            for part in (
+                person.relationship_to_user,
+                RELATIONSHIP_DISPLAY_ID.get(person.relationship_to_user, ""),
+                person.relationship_status,
+                " ".join(person.relevant_context),
+            )
+            if part
+        )
+        self._sync_fts(
+            conn,
+            entity_id=person.person_id,
+            entity_type="person",
+            title=title,
+            body=body,
+            is_searchable=(person.status == "active"),
+        )
+
+    def upsert_person(
+        self,
+        *,
+        canonical_name: str,
+        relationship_to_user: str = "acquaintance",
+        aliases: Sequence[str] = (),
+        relationship_status: str = "active",
+        context_note: Optional[str] = None,
+        disambiguator: Optional[str] = None,
+        source_request_id: Optional[str] = None,
+        confidence: float = 0.85,
+        now_utc: Optional[datetime] = None,
+    ) -> tuple[PersonRecord, str]:
+        """Create or update a person record cleanly with transition & disambiguation support.
+
+        Returns ``(person_record, action)`` where ``action`` is ``'saved'``,
+        ``'updated'``, or ``'transitioned'``.
+        """
+        from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+        clean_name = _clean_text(canonical_name, max_len=80)
+        if not clean_name or len(clean_name) < 2:
+            raise MemoryPolicyRejectedError("invalid_person_name", "Nama orang terlalu pendek.")
+        violation = self.policy.contains_sensitive_or_prohibited_content(clean_name)
+        if violation is not None:
+            raise MemoryPolicyRejectedError(violation[0], violation[1])
+
+        rel = (relationship_to_user or "acquaintance").strip().lower()
+        if rel not in VALID_RELATIONSHIPS:
+            rel = "other"
+
+        rel_status = _clean_text(relationship_status or ("ended" if rel == "ex_partner" else "active"), 40).lower()
+        clean_disamb = _clean_text(disambiguator, max_len=80) or None
+        clean_note = self._sanitize_third_party_note(context_note)
+        clean_aliases = []
+        for a in aliases:
+            ca = _clean_text(a, max_len=60)
+            if ca and _norm_key(ca) != _norm_key(clean_name) and _norm_key(ca) not in {_norm_key(x) for x in clean_aliases}:
+                clean_aliases.append(ca)
+
+        now_iso = _utc_now_iso(now_utc)
+        norm_name = _norm_key(clean_name)
+        norm_aliases = {_norm_key(a) for a in clean_aliases}
+        conf = round(max(0.0, min(1.0, float(confidence))), 4)
+
+        with self._mm._transaction() as conn:
+            active_rows = conn.execute(
+                "SELECT * FROM memory_people WHERE status = 'active' ORDER BY last_mentioned_at DESC"
+            ).fetchall()
+            active_people = [self._row_to_person(r) for r in active_rows]
+
+            matched: Optional[PersonRecord] = None
+            for existing in active_people:
+                ex_names = {_norm_key(existing.canonical_name)} | {_norm_key(a) for a in existing.aliases}
+                name_overlap = (norm_name in ex_names) or bool(norm_aliases & ex_names)
+                if not name_overlap:
+                    continue
+
+                # Check disambiguators to prevent merging two distinct people with the same name
+                if clean_disamb and existing.disambiguator:
+                    if _norm_key(clean_disamb) != _norm_key(existing.disambiguator):
+                        continue
+                elif (
+                    clean_disamb
+                    and not existing.disambiguator
+                    and existing.relationship_to_user != rel
+                    and (existing.relationship_to_user, rel) not in _COMPATIBLE_TRANSITIONS
+                ):
+                    # Distinct role + explicit disambiguator -> separate person!
+                    continue
+                elif (
+                    existing.disambiguator
+                    and not clean_disamb
+                    and existing.relationship_to_user != rel
+                    and rel not in ("acquaintance", "other")
+                    and (existing.relationship_to_user, rel) not in _COMPATIBLE_TRANSITIONS
+                ):
+                    continue
+                elif (
+                    existing.relationship_to_user != rel
+                    and rel not in ("acquaintance", "other")
+                    and existing.relationship_to_user not in ("acquaintance", "other")
+                    and (existing.relationship_to_user, rel) not in _COMPATIBLE_TRANSITIONS
+                ):
+                    # e.g., Rina (classmate) vs Rina (colleague) — incompatible non-transitional roles
+                    continue
+
+                matched = existing
+                break
+
+            if matched is None:
+                person_id = str(uuid.uuid4())
+                ctx_list = [clean_note] if clean_note else []
+                conn.execute(
+                    """
+                    INSERT INTO memory_people (
+                        person_id, canonical_name, aliases_json, relationship_to_user,
+                        relationship_status, relationship_history_json, relevant_context_json,
+                        disambiguator, first_mentioned_at, last_mentioned_at, confidence,
+                        status, merged_into_person_id, source_request_id, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?)
+                    """,
+                    (
+                        person_id,
+                        clean_name,
+                        json.dumps(clean_aliases, ensure_ascii=False),
+                        rel,
+                        rel_status,
+                        json.dumps([], ensure_ascii=False),
+                        json.dumps(ctx_list, ensure_ascii=False),
+                        clean_disamb,
+                        now_iso,
+                        now_iso,
+                        conf,
+                        source_request_id,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM memory_people WHERE person_id = ?", (person_id,)
+                ).fetchone()
+                person = self._row_to_person(row)
+                self._index_person_row(conn, person)
+                return person, "saved"
+
+            # Update existing matched person cleanly
+            merged_aliases = list(matched.aliases)
+            seen_alias_norms = {_norm_key(matched.canonical_name)} | {_norm_key(a) for a in merged_aliases}
+            if _norm_key(clean_name) not in seen_alias_norms:
+                merged_aliases.append(clean_name)
+                seen_alias_norms.add(_norm_key(clean_name))
+            for a in clean_aliases:
+                if _norm_key(a) not in seen_alias_norms:
+                    merged_aliases.append(a)
+                    seen_alias_norms.add(_norm_key(a))
+
+            merged_ctx = list(matched.relevant_context)
+            if clean_note and _norm_key(clean_note) not in {_norm_key(c) for c in merged_ctx}:
+                merged_ctx.append(clean_note)
+                merged_ctx = merged_ctx[-6:]
+
+            history_list = list(matched.relationship_history)
+            new_rel = matched.relationship_to_user
+            new_rel_status = matched.relationship_status
+            action = "updated"
+
+            if rel != matched.relationship_to_user and rel not in ("acquaintance", "other"):
+                history_list.append(
+                    {
+                        "from_relationship": matched.relationship_to_user,
+                        "to_relationship": rel,
+                        "from_status": matched.relationship_status,
+                        "to_status": rel_status,
+                        "changed_at": now_iso,
+                        "note": clean_note or "",
+                    }
+                )
+                new_rel = rel
+                new_rel_status = rel_status
+                action = "transitioned"
+            elif rel_status != matched.relationship_status and rel_status:
+                new_rel_status = rel_status
+
+            new_disamb = matched.disambiguator or clean_disamb
+            new_conf = max(matched.confidence, conf)
+
+            conn.execute(
+                """
+                UPDATE memory_people
+                SET aliases_json = ?,
+                    relationship_to_user = ?,
+                    relationship_status = ?,
+                    relationship_history_json = ?,
+                    relevant_context_json = ?,
+                    disambiguator = ?,
+                    last_mentioned_at = ?,
+                    confidence = ?,
+                    source_request_id = COALESCE(?, source_request_id),
+                    updated_at = ?
+                WHERE person_id = ?
+                """,
+                (
+                    json.dumps(merged_aliases, ensure_ascii=False),
+                    new_rel,
+                    new_rel_status,
+                    json.dumps(history_list, ensure_ascii=False),
+                    json.dumps(merged_ctx, ensure_ascii=False),
+                    new_disamb,
+                    now_iso,
+                    new_conf,
+                    source_request_id,
+                    now_iso,
+                    matched.person_id,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM memory_people WHERE person_id = ?", (matched.person_id,)
+            ).fetchone()
+            person = self._row_to_person(row)
+            self._index_person_row(conn, person)
+            return person, action
+
+    def get_person(self, person_id: str) -> Optional[PersonRecord]:
+        with self._mm._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM memory_people WHERE person_id = ?", (person_id,)
+            ).fetchone()
+            return self._row_to_person(row) if row is not None else None
+
+    def list_people(
+        self,
+        *,
+        status: str = "active",
+        search_query: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[PersonRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        if search_query and search_query.strip():
+            like = f"%{search_query.strip().lower()}%"
+            clauses.append(
+                "(LOWER(canonical_name) LIKE ? OR LOWER(aliases_json) LIKE ? "
+                "OR LOWER(relationship_to_user) LIKE ? OR LOWER(COALESCE(disambiguator, '')) LIKE ? "
+                "OR LOWER(relevant_context_json) LIKE ?)"
+            )
+            params.extend([like, like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._mm._transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM memory_people
+                {where_sql}
+                ORDER BY last_mentioned_at DESC, updated_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [self._row_to_person(r) for r in rows]
+
+    def update_person(
+        self,
+        person_id: str,
+        *,
+        canonical_name: Optional[str] = None,
+        aliases: Optional[Sequence[str]] = None,
+        relationship_to_user: Optional[str] = None,
+        relationship_status: Optional[str] = None,
+        disambiguator: Optional[str] = None,
+        relevant_context: Optional[Sequence[str]] = None,
+        note: str = "user_manual_edit",
+    ) -> PersonRecord:
+        from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM memory_people WHERE person_id = ?", (person_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Person {person_id!r} not found.")
+            existing = self._row_to_person(row)
+
+            new_name = existing.canonical_name
+            if canonical_name is not None:
+                cleaned = _clean_text(canonical_name, max_len=80)
+                if len(cleaned) < 2:
+                    raise MemoryPolicyRejectedError("invalid_person_name", "Nama orang terlalu pendek.")
+                v = self.policy.contains_sensitive_or_prohibited_content(cleaned)
+                if v is not None:
+                    raise MemoryPolicyRejectedError(v[0], v[1])
+                new_name = cleaned
+
+            new_aliases = list(existing.aliases)
+            if aliases is not None:
+                new_aliases = []
+                for a in aliases:
+                    ca = _clean_text(a, max_len=60)
+                    if ca and _norm_key(ca) != _norm_key(new_name):
+                        if _norm_key(ca) not in {_norm_key(x) for x in new_aliases}:
+                            new_aliases.append(ca)
+
+            new_rel = existing.relationship_to_user
+            new_rel_status = existing.relationship_status
+            history_list = list(existing.relationship_history)
+            if relationship_to_user is not None:
+                candidate_rel = relationship_to_user.strip().lower()
+                if candidate_rel not in VALID_RELATIONSHIPS:
+                    candidate_rel = "other"
+                if candidate_rel != existing.relationship_to_user:
+                    target_status = (
+                        relationship_status.strip().lower()
+                        if relationship_status
+                        else ("ended" if candidate_rel == "ex_partner" else "active")
+                    )
+                    history_list.append(
+                        {
+                            "from_relationship": existing.relationship_to_user,
+                            "to_relationship": candidate_rel,
+                            "from_status": existing.relationship_status,
+                            "to_status": target_status,
+                            "changed_at": now_iso,
+                            "note": note,
+                        }
+                    )
+                    new_rel = candidate_rel
+                    new_rel_status = target_status
+            elif relationship_status is not None:
+                new_rel_status = _clean_text(relationship_status, 40).lower() or existing.relationship_status
+
+            new_disamb = existing.disambiguator
+            if disambiguator is not None:
+                new_disamb = _clean_text(disambiguator, max_len=80) or None
+
+            new_ctx = list(existing.relevant_context)
+            if relevant_context is not None:
+                new_ctx = []
+                for c in relevant_context:
+                    sc = self._sanitize_third_party_note(c)
+                    if sc and _norm_key(sc) not in {_norm_key(x) for x in new_ctx}:
+                        new_ctx.append(sc)
+
+            conn.execute(
+                """
+                UPDATE memory_people
+                SET canonical_name = ?,
+                    aliases_json = ?,
+                    relationship_to_user = ?,
+                    relationship_status = ?,
+                    relationship_history_json = ?,
+                    relevant_context_json = ?,
+                    disambiguator = ?,
+                    updated_at = ?
+                WHERE person_id = ?
+                """,
+                (
+                    new_name,
+                    json.dumps(new_aliases, ensure_ascii=False),
+                    new_rel,
+                    new_rel_status,
+                    json.dumps(history_list, ensure_ascii=False),
+                    json.dumps(new_ctx, ensure_ascii=False),
+                    new_disamb,
+                    now_iso,
+                    person_id,
+                ),
+            )
+            updated = self._row_to_person(
+                conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (person_id,)).fetchone()
+            )
+            self._index_person_row(conn, updated)
+            return updated
+
+    def merge_people(self, primary_id: str, duplicate_id: str) -> PersonRecord:
+        """Merge a duplicate person record cleanly into ``primary_id``."""
+        if primary_id == duplicate_id:
+            p = self.get_person(primary_id)
+            if p is None:
+                raise KeyError(f"Person {primary_id!r} not found.")
+            return p
+
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            p_row = conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (primary_id,)).fetchone()
+            d_row = conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (duplicate_id,)).fetchone()
+            if p_row is None or d_row is None:
+                raise KeyError("Primary or duplicate person record not found.")
+
+            primary = self._row_to_person(p_row)
+            duplicate = self._row_to_person(d_row)
+
+            # Merge aliases (including duplicate's canonical name if distinct)
+            merged_aliases = list(primary.aliases)
+            seen = {_norm_key(primary.canonical_name)} | {_norm_key(a) for a in merged_aliases}
+            for cand in [duplicate.canonical_name, *duplicate.aliases]:
+                if cand and _norm_key(cand) not in seen:
+                    merged_aliases.append(cand)
+                    seen.add(_norm_key(cand))
+
+            # Merge context & history
+            merged_ctx = list(primary.relevant_context)
+            seen_ctx = {_norm_key(c) for c in merged_ctx}
+            for c in duplicate.relevant_context:
+                if _norm_key(c) not in seen_ctx:
+                    merged_ctx.append(c)
+                    seen_ctx.add(_norm_key(c))
+            merged_ctx = merged_ctx[-8:]
+
+            merged_hist = list(primary.relationship_history) + list(duplicate.relationship_history)
+            first_seen = min(primary.first_mentioned_at, duplicate.first_mentioned_at)
+            last_seen = max(primary.last_mentioned_at, duplicate.last_mentioned_at)
+            disamb = primary.disambiguator or duplicate.disambiguator
+
+            conn.execute(
+                """
+                UPDATE memory_people
+                SET aliases_json = ?,
+                    relevant_context_json = ?,
+                    relationship_history_json = ?,
+                    disambiguator = ?,
+                    first_mentioned_at = ?,
+                    last_mentioned_at = ?,
+                    updated_at = ?
+                WHERE person_id = ?
+                """,
+                (
+                    json.dumps(merged_aliases, ensure_ascii=False),
+                    json.dumps(merged_ctx, ensure_ascii=False),
+                    json.dumps(merged_hist, ensure_ascii=False),
+                    disamb,
+                    first_seen,
+                    last_seen,
+                    now_iso,
+                    primary_id,
+                ),
+            )
+
+            # Re-link episode-people rows safely without PK conflict
+            ep_links = conn.execute(
+                "SELECT episode_id, role_in_episode FROM memory_episode_people WHERE person_id = ?",
+                (duplicate_id,),
+            ).fetchall()
+            for link in ep_links:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_episode_people (episode_id, person_id, role_in_episode)
+                    VALUES (?, ?, ?)
+                    """,
+                    (link["episode_id"], primary_id, link["role_in_episode"]),
+                )
+            conn.execute("DELETE FROM memory_episode_people WHERE person_id = ?", (duplicate_id,))
+
+            # Re-link ongoing/historical threads referencing duplicate_id
+            thread_rows = conn.execute("SELECT thread_id, people_ids_json FROM memory_threads").fetchall()
+            for tr in thread_rows:
+                pids = [str(x) for x in _safe_json_list(tr["people_ids_json"])]
+                if duplicate_id in pids:
+                    updated_pids = []
+                    for pid in pids:
+                        mapped = primary_id if pid == duplicate_id else pid
+                        if mapped not in updated_pids:
+                            updated_pids.append(mapped)
+                    conn.execute(
+                        "UPDATE memory_threads SET people_ids_json = ?, updated_at = ? WHERE thread_id = ?",
+                        (json.dumps(updated_pids, ensure_ascii=False), now_iso, tr["thread_id"]),
+                    )
+
+            # Mark duplicate as merged and remove from FTS5
+            conn.execute(
+                """
+                UPDATE memory_people
+                SET status = 'merged', merged_into_person_id = ?, updated_at = ?
+                WHERE person_id = ?
+                """,
+                (primary_id, now_iso, duplicate_id),
+            )
+            self._sync_fts(
+                conn,
+                entity_id=duplicate_id,
+                entity_type="person",
+                title="",
+                body="",
+                is_searchable=False,
+            )
+
+            merged_person = self._row_to_person(
+                conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (primary_id,)).fetchone()
+            )
+            self._index_person_row(conn, merged_person)
+            return merged_person
+
+    def archive_person(self, person_id: str) -> bool:
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE memory_people SET status = 'archived', updated_at = ? WHERE person_id = ? AND status != 'deleted'",
+                (now_iso, person_id),
+            )
+            if cur.rowcount:
+                self._sync_fts(conn, entity_id=person_id, entity_type="person", title="", body="", is_searchable=False)
+                return True
+            return False
+
+    def delete_person(self, person_id: str) -> bool:
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE memory_people SET status = 'deleted', updated_at = ? WHERE person_id = ?",
+                (now_iso, person_id),
+            )
+            if cur.rowcount:
+                conn.execute("DELETE FROM memory_episode_people WHERE person_id = ?", (person_id,))
+                self._sync_fts(conn, entity_id=person_id, entity_type="person", title="", body="", is_searchable=False)
+                return True
+            return False
+
+    def resolve_person_references(
+        self,
+        query: str,
+        *,
+        history: Optional[Sequence[dict[str, str]]] = None,
+        active_threads: Optional[Sequence[ThreadRecord]] = None,
+    ) -> EntityResolutionResult:
+        """Resolve names, aliases, relationship labels, and pronouns cleanly.
+
+        NEVER guesses when two or more active people match ambiguously.
+        """
+        text = (query or "").strip()
+        if not text:
+            return EntityResolutionResult()
+
+        people = self.list_people(status="active", limit=100)
+        if not people:
+            return EntityResolutionResult()
+
+        q_low = text.lower()
+        q_tokens = set(_tokenize_fts(q_low))
+
+        # --- Pass 1: Direct canonical name or alias match in current query ---
+        name_matches: list[PersonRecord] = []
+        for person in people:
+            candidate_names = [person.canonical_name, *person.aliases]
+            for nm in candidate_names:
+                nm_clean = nm.strip()
+                if len(nm_clean) < 2:
+                    continue
+                if re.search(rf"(?<!\w){re.escape(nm_clean)}(?!\w)", text, re.IGNORECASE):
+                    name_matches.append(person)
+                    break
+
+        if name_matches:
+            # Group by normalized name to detect same-name collisions (e.g., two Rinas)
+            if len(name_matches) == 1:
+                return EntityResolutionResult(
+                    matched_people=(name_matches[0],),
+                    resolution_method="name_or_alias",
+                )
+
+            # Multiple matched people: check whether they share the same name/alias
+            # (ambiguity!) vs two distinct people explicitly mentioned together ("Dina dan Raka")
+            distinct_canonical = {_norm_key(p.canonical_name) for p in name_matches}
+            if len(distinct_canonical) == 1:
+                # Same name collision — try narrowing via disambiguator or relationship keywords
+                narrowed = self._narrow_by_context_hints(name_matches, q_low, history)
+                if len(narrowed) == 1:
+                    return EntityResolutionResult(
+                        matched_people=(narrowed[0],),
+                        resolution_method="name_disambiguated",
+                    )
+                labels = " atau ".join(p.display_label for p in name_matches[:3])
+                return EntityResolutionResult(
+                    ambiguous=True,
+                    ambiguous_candidates=tuple(name_matches[:4]),
+                    resolution_method="ambiguous_same_name",
+                    clarification_hint=(
+                        f"Ada lebih dari satu orang bernama sama ({labels}). "
+                        "Tanyakan klarifikasi singkat siapa yang dimaksud tanpa menebak."
+                    ),
+                )
+            # Distinct people mentioned together in the same message
+            return EntityResolutionResult(
+                matched_people=tuple(name_matches),
+                resolution_method="multiple_named",
+            )
+
+        # --- Pass 2: Relationship phrase match ("mantanku", "pacarku", "ibuku", ...) ---
+        for pat, rel_targets in _RELATIONSHIP_QUERY_MAP:
+            if pat.search(text):
+                rel_matches = [p for p in people if p.relationship_to_user in rel_targets]
+                if len(rel_matches) == 1:
+                    return EntityResolutionResult(
+                        matched_people=(rel_matches[0],),
+                        resolution_method="relationship_label",
+                    )
+                if len(rel_matches) > 1:
+                    narrowed = self._narrow_by_context_hints(rel_matches, q_low, history)
+                    if len(narrowed) == 1:
+                        return EntityResolutionResult(
+                            matched_people=(narrowed[0],),
+                            resolution_method="relationship_disambiguated",
+                        )
+                    labels = " atau ".join(p.display_label for p in rel_matches[:3])
+                    return EntityResolutionResult(
+                        ambiguous=True,
+                        ambiguous_candidates=tuple(rel_matches[:4]),
+                        resolution_method="ambiguous_relationship",
+                        clarification_hint=(
+                            f"Ada lebih dari satu orang dengan peran tersebut ({labels}). "
+                            "Tanyakan klarifikasi singkat siapa yang dimaksud."
+                        ),
+                    )
+
+        # --- Pass 3: Pronoun / anaphora ("dia", "orang itu", "mereka") ---
+        if _PRONOUN_REF_RE.search(text):
+            # 3a. Check recent in-session conversation history first
+            if history:
+                hist_matches: list[PersonRecord] = []
+                for turn in reversed(list(history)[-6:]):
+                    turn_text = str(turn.get("content", "") or "")
+                    for person in people:
+                        for nm in (person.canonical_name, *person.aliases):
+                            if len(nm.strip()) >= 2 and re.search(
+                                rf"(?<!\w){re.escape(nm.strip())}(?!\w)", turn_text, re.IGNORECASE
+                            ):
+                                if person not in hist_matches:
+                                    hist_matches.append(person)
+                                break
+                    if hist_matches:
+                        break
+                if len(hist_matches) == 1:
+                    return EntityResolutionResult(
+                        matched_people=(hist_matches[0],),
+                        resolution_method="pronoun_recent_history",
+                    )
+                if len(hist_matches) > 1:
+                    labels = " atau ".join(p.display_label for p in hist_matches[:3])
+                    return EntityResolutionResult(
+                        ambiguous=True,
+                        ambiguous_candidates=tuple(hist_matches[:4]),
+                        resolution_method="ambiguous_pronoun_history",
+                        clarification_hint=(
+                            f"Kata ganti merujuk secara ambigu antara {labels}. "
+                            "Tanyakan klarifikasi singkat siapa yang dimaksud."
+                        ),
+                    )
+
+            # 3b. Cross-session pronoun resolution via active ongoing threads
+            threads = (
+                list(active_threads)
+                if active_threads is not None
+                else self.list_threads(status="ongoing", limit=10)
+            )
+            people_by_id = {p.person_id: p for p in people}
+            thread_people: list[PersonRecord] = []
+            scored_threads: list[tuple[int, ThreadRecord]] = []
+            for th in threads:
+                th_tokens = set(_tokenize_fts(f"{th.title} {th.last_known_context} {th.topic}"))
+                overlap = len(q_tokens & th_tokens)
+                if th.people_ids:
+                    scored_threads.append((overlap, th))
+                for pid in th.people_ids:
+                    p = people_by_id.get(pid)
+                    if p is not None and p not in thread_people:
+                        thread_people.append(p)
+
+            # If query keywords specifically overlap ONE thread, use its linked people
+            if scored_threads:
+                scored_threads.sort(key=lambda pair: (pair[0], pair[1].last_discussed_at), reverse=True)
+                best_overlap, best_th = scored_threads[0]
+                second_overlap = scored_threads[1][0] if len(scored_threads) > 1 else -1
+                if best_overlap > 0 and best_overlap > second_overlap:
+                    linked = [people_by_id[pid] for pid in best_th.people_ids if pid in people_by_id]
+                    if len(linked) == 1:
+                        return EntityResolutionResult(
+                            matched_people=(linked[0],),
+                            resolution_method="pronoun_thread_topic_match",
+                        )
+
+            if len(thread_people) == 1:
+                return EntityResolutionResult(
+                    matched_people=(thread_people[0],),
+                    resolution_method="pronoun_single_ongoing_thread",
+                )
+            if len(thread_people) > 1:
+                labels = " atau ".join(p.display_label for p in thread_people[:3])
+                return EntityResolutionResult(
+                    ambiguous=True,
+                    ambiguous_candidates=tuple(thread_people[:4]),
+                    resolution_method="ambiguous_pronoun_threads",
+                    clarification_hint=(
+                        f"Ada beberapa orang dalam topik berjalan ({labels}). "
+                        "Tanyakan klarifikasi singkat siapa yang dimaksud daripada menebak."
+                    ),
+                )
+
+            # 3c. Fallback when no ongoing thread exists: only resolve if exactly 1 active person exists
+            if len(people) == 1:
+                return EntityResolutionResult(
+                    matched_people=(people[0],),
+                    resolution_method="pronoun_sole_active_person",
+                )
+            if len(people) > 1:
+                labels = " atau ".join(p.display_label for p in people[:3])
+                return EntityResolutionResult(
+                    ambiguous=True,
+                    ambiguous_candidates=tuple(people[:4]),
+                    resolution_method="ambiguous_pronoun_multiple_people",
+                    clarification_hint=(
+                        f"Kata ganti 'dia' belum jelas merujuk ke siapa ({labels}). "
+                        "Tanyakan klarifikasi singkat tanpa menebak."
+                    ),
+                )
+
+        return EntityResolutionResult()
+
+    @staticmethod
+    def _narrow_by_context_hints(
+        candidates: Sequence[PersonRecord],
+        query_lower: str,
+        history: Optional[Sequence[dict[str, str]]] = None,
+    ) -> list[PersonRecord]:
+        """Try narrowing same-name/same-role candidates via explicit disambiguator keywords."""
+        combined_text = query_lower
+        if history:
+            recent = " ".join(str(t.get("content", "") or "") for t in list(history)[-3:]).lower()
+            combined_text = f"{query_lower} {recent}"
+
+        tokens = set(_tokenize_fts(combined_text))
+        scored: list[tuple[int, PersonRecord]] = []
+        for p in candidates:
+            hint_text = " ".join(
+                part
+                for part in (
+                    p.disambiguator or "",
+                    p.relationship_to_user,
+                    RELATIONSHIP_DISPLAY_ID.get(p.relationship_to_user, ""),
+                    " ".join(p.relevant_context),
+                )
+                if part
+            ).lower()
+            hint_tokens = set(_tokenize_fts(hint_text))
+            overlap = len(tokens & hint_tokens)
+            # Also handle semantic shortcuts ("kampus"/"kuliah" -> classmate, "kantor"/"kerja" -> colleague)
+            if p.relationship_to_user == "classmate" and ({"kampus", "kuliah", "kelas", "skripsi"} & tokens):
+                overlap += 2
+            if p.relationship_to_user == "colleague" and ({"kantor", "kerja", "tim", "proyek"} & tokens):
+                overlap += 2
+            if overlap > 0:
+                scored.append((overlap, p))
+
+        if not scored:
+            return list(candidates)
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        top_score = scored[0][0]
+        top_matches = [p for sc, p in scored if sc == top_score]
+        return top_matches
+
+    # ------------------------------------------------------------------
+    # 3. Episodic Memory
+    # ------------------------------------------------------------------
+
+    def _hydrate_episode(self, conn: sqlite3.Connection, row: sqlite3.Row) -> EpisodeRecord:
+        ep_id = str(row["episode_id"])
+        linked_rows = conn.execute(
+            """
+            SELECT p.person_id, p.canonical_name
+            FROM memory_episode_people ep
+            JOIN memory_people p ON p.person_id = ep.person_id
+            WHERE ep.episode_id = ?
+            """,
+            (ep_id,),
+        ).fetchall()
+        pids = tuple(str(r["person_id"]) for r in linked_rows)
+        pnames = tuple(str(r["canonical_name"]) for r in linked_rows)
+        return EpisodeRecord(
+            episode_id=ep_id,
+            occurred_date=str(row["occurred_date"]),
+            topic=str(row["topic"]),
+            summary=str(row["summary"]),
+            user_stated_feelings=row["user_stated_feelings"],
+            user_intent=row["user_intent"],
+            unresolved_context=row["unresolved_context"],
+            importance=str(row["importance"]),
+            status=str(row["status"]),
+            people_ids=pids,
+            people_names=pnames,
+            source_request_id=row["source_request_id"],
+            confidence=float(row["confidence"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _index_episode_row(self, conn: sqlite3.Connection, ep: EpisodeRecord) -> None:
+        title = f"{ep.topic} {' '.join(ep.people_names)}".strip()
+        body = " ".join(
+            part
+            for part in (
+                ep.summary,
+                ep.user_stated_feelings or "",
+                ep.unresolved_context or "",
+                ep.occurred_date,
+            )
+            if part
+        )
+        self._sync_fts(
+            conn,
+            entity_id=ep.episode_id,
+            entity_type="episode",
+            title=title,
+            body=body,
+            is_searchable=(ep.status in ("active", "resolved")),
+        )
+
+    def record_episode(
+        self,
+        *,
+        topic: str,
+        summary: str,
+        people_ids: Sequence[str] = (),
+        user_stated_feelings: Optional[str] = None,
+        user_intent: Optional[str] = None,
+        unresolved_context: Optional[str] = None,
+        importance: str = "medium",
+        occurred_date: Optional[str] = None,
+        source_request_id: Optional[str] = None,
+        confidence: float = 0.85,
+        now_utc: Optional[datetime] = None,
+    ) -> tuple[EpisodeRecord, str]:
+        """Store a concise structured episode summary (episode-scoped, non-clinical)."""
+        from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+        clean_summary = _clean_text(summary, max_len=360)
+        if len(clean_summary) < 6:
+            raise MemoryPolicyRejectedError("invalid_episode_summary", "Ringkasan cerita terlalu pendek.")
+
+        for field_text in (clean_summary, user_stated_feelings, unresolved_context):
+            if field_text:
+                v = self.policy.contains_sensitive_or_prohibited_content(field_text)
+                if v is not None:
+                    raise MemoryPolicyRejectedError(v[0], v[1])
+
+        clean_topic = _clean_text(topic or "general", max_len=60).lower().replace(" ", "_")
+        clean_feelings = _clean_text(user_stated_feelings, max_len=140) or None
+        clean_intent = _clean_text(user_intent, max_len=100) or None
+        clean_unresolved = _clean_text(unresolved_context, max_len=240) or None
+        imp = importance.strip().lower() if importance else "medium"
+        if imp not in ("low", "medium", "high"):
+            imp = "medium"
+
+        now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="microseconds")
+        occ_date = (occurred_date or now_dt.date().isoformat()).strip()[:32]
+        conf = round(max(0.0, min(1.0, float(confidence))), 4)
+        unique_pids = list(dict.fromkeys(str(pid) for pid in people_ids if pid))
+
+        with self._mm._transaction() as conn:
+            # Check for exact normalized duplicate active episode
+            dup_rows = conn.execute(
+                """
+                SELECT * FROM memory_episodes
+                WHERE status = 'active' AND topic = ?
+                ORDER BY updated_at DESC LIMIT 10
+                """,
+                (clean_topic,),
+            ).fetchall()
+            for dr in dup_rows:
+                if _norm_key(str(dr["summary"])) == _norm_key(clean_summary):
+                    ep = self._hydrate_episode(conn, dr)
+                    return ep, "duplicate"
+
+            ep_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO memory_episodes (
+                    episode_id, occurred_date, topic, summary, user_stated_feelings,
+                    user_intent, unresolved_context, importance, status,
+                    source_request_id, confidence, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                """,
+                (
+                    ep_id,
+                    occ_date,
+                    clean_topic,
+                    clean_summary,
+                    clean_feelings,
+                    clean_intent,
+                    clean_unresolved,
+                    imp,
+                    source_request_id,
+                    conf,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            for pid in unique_pids:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_episode_people (episode_id, person_id, role_in_episode)
+                    VALUES (?, ?, 'involved')
+                    """,
+                    (ep_id, pid),
+                )
+            row = conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (ep_id,)).fetchone()
+            ep = self._hydrate_episode(conn, row)
+            self._index_episode_row(conn, ep)
+            return ep, "saved"
+
+    def update_episode(
+        self,
+        episode_id: str,
+        *,
+        topic: Optional[str] = None,
+        summary: Optional[str] = None,
+        user_stated_feelings: Optional[str] = None,
+        user_intent: Optional[str] = None,
+        unresolved_context: Optional[str] = None,
+        importance: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> EpisodeRecord:
+        from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            row = conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Episode {episode_id!r} not found.")
+            existing = self._hydrate_episode(conn, row)
+
+            new_summary = existing.summary
+            if summary is not None:
+                cs = _clean_text(summary, max_len=360)
+                v = self.policy.contains_sensitive_or_prohibited_content(cs)
+                if v is not None:
+                    raise MemoryPolicyRejectedError(v[0], v[1])
+                new_summary = cs
+
+            new_feelings = existing.user_stated_feelings
+            if user_stated_feelings is not None:
+                cf = _clean_text(user_stated_feelings, max_len=140) or None
+                if cf:
+                    v = self.policy.contains_sensitive_or_prohibited_content(cf)
+                    if v is not None:
+                        raise MemoryPolicyRejectedError(v[0], v[1])
+                new_feelings = cf
+
+            new_unresolved = existing.unresolved_context
+            if unresolved_context is not None:
+                cu = _clean_text(unresolved_context, max_len=240) or None
+                if cu:
+                    v = self.policy.contains_sensitive_or_prohibited_content(cu)
+                    if v is not None:
+                        raise MemoryPolicyRejectedError(v[0], v[1])
+                new_unresolved = cu
+
+            new_topic = _clean_text(topic, 60).lower().replace(" ", "_") if topic else existing.topic
+            new_intent = _clean_text(user_intent, 100) if user_intent is not None else existing.user_intent
+            new_imp = importance.strip().lower() if importance in ("low", "medium", "high") else existing.importance
+            new_status = status if status in ("active", "resolved", "archived", "deleted") else existing.status
+
+            conn.execute(
+                """
+                UPDATE memory_episodes
+                SET topic = ?, summary = ?, user_stated_feelings = ?, user_intent = ?,
+                    unresolved_context = ?, importance = ?, status = ?, updated_at = ?
+                WHERE episode_id = ?
+                """,
+                (
+                    new_topic,
+                    new_summary,
+                    new_feelings,
+                    new_intent,
+                    new_unresolved,
+                    new_imp,
+                    new_status,
+                    now_iso,
+                    episode_id,
+                ),
+            )
+            updated = self._hydrate_episode(
+                conn, conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            )
+            self._index_episode_row(conn, updated)
+            return updated
+
+    def mark_episode_resolved(self, episode_id: str, resolution_note: str = "") -> EpisodeRecord:
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            row = conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Episode {episode_id!r} not found.")
+            existing = self._hydrate_episode(conn, row)
+            note = _clean_text(resolution_note, max_len=140)
+            new_summary = existing.summary
+            if note and note.lower() not in existing.summary.lower():
+                new_summary = _clean_text(f"{existing.summary} [Selesai: {note}]", max_len=360)
+            conn.execute(
+                """
+                UPDATE memory_episodes
+                SET status = 'resolved', summary = ?, unresolved_context = NULL, updated_at = ?
+                WHERE episode_id = ?
+                """,
+                (new_summary, now_iso, episode_id),
+            )
+            updated = self._hydrate_episode(
+                conn, conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            )
+            self._index_episode_row(conn, updated)
+            return updated
+
+    def archive_episode(self, episode_id: str) -> bool:
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE memory_episodes SET status = 'archived', updated_at = ? WHERE episode_id = ?",
+                (now_iso, episode_id),
+            )
+            if cur.rowcount:
+                self._sync_fts(conn, entity_id=episode_id, entity_type="episode", title="", body="", is_searchable=False)
+                return True
+            return False
+
+    def delete_episode(self, episode_id: str) -> bool:
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE memory_episodes SET status = 'deleted', updated_at = ? WHERE episode_id = ?",
+                (now_iso, episode_id),
+            )
+            if cur.rowcount:
+                self._sync_fts(conn, entity_id=episode_id, entity_type="episode", title="", body="", is_searchable=False)
+                return True
+            return False
+
+    def list_episodes(
+        self,
+        *,
+        status: str = "active",
+        person_id: Optional[str] = None,
+        topic: Optional[str] = None,
+        search_query: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[EpisodeRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        join_sql = ""
+
+        if person_id:
+            join_sql = "JOIN memory_episode_people ep ON ep.episode_id = e.episode_id"
+            clauses.append("ep.person_id = ?")
+            params.append(person_id)
+
+        if status == "non_deleted":
+            clauses.append("e.status IN ('active', 'resolved', 'archived')")
+        elif status and status != "all":
+            clauses.append("e.status = ?")
+            params.append(status)
+        else:
+            clauses.append("e.status != 'deleted'")
+
+        if topic:
+            clauses.append("e.topic = ?")
+            params.append(topic.strip().lower())
+
+        if search_query and search_query.strip():
+            like = f"%{search_query.strip().lower()}%"
+            clauses.append(
+                "(LOWER(e.summary) LIKE ? OR LOWER(e.topic) LIKE ? "
+                "OR LOWER(COALESCE(e.unresolved_context, '')) LIKE ?)"
+            )
+            params.extend([like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+
+        with self._mm._transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT e.* FROM memory_episodes e
+                {join_sql}
+                {where_sql}
+                ORDER BY e.updated_at DESC, e.occurred_date DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [self._hydrate_episode(conn, r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # 4. Ongoing Conversation Threads
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
+        pids = tuple(str(x) for x in _safe_json_list(row["people_ids_json"]) if str(x).strip())
+        explained = tuple(str(x) for x in _safe_json_list(row["already_explained_json"]) if str(x).strip())
+        return ThreadRecord(
+            thread_id=str(row["thread_id"]),
+            topic=str(row["topic"]),
+            title=str(row["title"]),
+            people_ids=pids,
+            last_known_context=str(row["last_known_context"]),
+            already_explained=explained,
+            status=str(row["status"]),
+            user_preference_mode=str(row["user_preference_mode"]),
+            sensitive_for_greeting=bool(int(row["sensitive_for_greeting"])),
+            first_discussed_at=str(row["first_discussed_at"]),
+            last_discussed_at=str(row["last_discussed_at"]),
+            source_request_id=row["source_request_id"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _index_thread_row(self, conn: sqlite3.Connection, th: ThreadRecord) -> None:
+        body = " ".join([th.topic, th.last_known_context, *th.already_explained])
+        self._sync_fts(
+            conn,
+            entity_id=th.thread_id,
+            entity_type="thread",
+            title=th.title,
+            body=body,
+            is_searchable=(th.status in ("ongoing", "resolved", "historical")),
+        )
+
+    def _is_thread_greeting_sensitive(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        topic: str,
+        title: str,
+        context: str,
+        people_ids: Sequence[str],
+        explicit_flag: Optional[bool] = None,
+    ) -> bool:
+        if explicit_flag:
+            return True
+        if topic.strip().lower() in GREETING_SENSITIVE_TOPICS:
+            return True
+        combined = f"{topic} {title} {context}"
+        if _GREETING_SENSITIVE_TEXT_RE.search(combined):
+            return True
+        if people_ids:
+            placeholders = ",".join("?" for _ in people_ids)
+            rows = conn.execute(
+                f"SELECT relationship_to_user FROM memory_people WHERE person_id IN ({placeholders})",
+                list(people_ids),
+            ).fetchall()
+            for r in rows:
+                if str(r["relationship_to_user"]) == "ex_partner":
+                    return True
+        return False
+
+    def upsert_thread(
+        self,
+        *,
+        topic: str,
+        title: str,
+        last_known_context: str,
+        people_ids: Sequence[str] = (),
+        already_explained: Sequence[str] = (),
+        user_preference_mode: str = "unspecified",
+        sensitive_for_greeting: Optional[bool] = None,
+        source_request_id: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> tuple[ThreadRecord, str]:
+        """Create or update an ongoing conversation thread cleanly."""
+        from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+        clean_title = _clean_text(title, max_len=120)
+        clean_ctx = _clean_text(last_known_context, max_len=360)
+        clean_topic = _clean_text(topic or "general", max_len=60).lower().replace(" ", "_")
+
+        for txt in (clean_title, clean_ctx, *already_explained):
+            if txt:
+                v = self.policy.contains_sensitive_or_prohibited_content(txt)
+                if v is not None:
+                    raise MemoryPolicyRejectedError(v[0], v[1])
+
+        pref_mode = (user_preference_mode or "unspecified").strip().lower()
+        if pref_mode not in ("listening_only", "seeking_advice", "unspecified"):
+            pref_mode = "unspecified"
+
+        clean_pids = list(dict.fromkeys(str(p) for p in people_ids if p))
+        clean_explained = [_clean_text(x, max_len=180) for x in already_explained if _clean_text(x, 180)]
+        now_iso = _utc_now_iso(now_utc)
+
+        with self._mm._transaction() as conn:
+            is_sensitive = self._is_thread_greeting_sensitive(
+                conn,
+                topic=clean_topic,
+                title=clean_title,
+                context=clean_ctx,
+                people_ids=clean_pids,
+                explicit_flag=sensitive_for_greeting,
+            )
+
+            existing_rows = conn.execute(
+                "SELECT * FROM memory_threads WHERE status = 'ongoing' ORDER BY last_discussed_at DESC"
+            ).fetchall()
+            matched: Optional[ThreadRecord] = None
+            title_tokens = set(_tokenize_fts(clean_title))
+            for r in existing_rows:
+                th = self._row_to_thread(r)
+                pid_overlap = bool(set(clean_pids) & set(th.people_ids)) if clean_pids and th.people_ids else False
+                if th.topic == clean_topic and (pid_overlap or (not clean_pids and not th.people_ids)):
+                    matched = th
+                    break
+                if pid_overlap and len(title_tokens & set(_tokenize_fts(th.title))) >= 1:
+                    matched = th
+                    break
+                if _norm_key(th.title) == _norm_key(clean_title):
+                    matched = th
+                    break
+
+            if matched is None:
+                thread_id = str(uuid.uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO memory_threads (
+                        thread_id, topic, title, people_ids_json, last_known_context,
+                        already_explained_json, status, user_preference_mode,
+                        sensitive_for_greeting, first_discussed_at, last_discussed_at,
+                        source_request_id, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'ongoing', ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        thread_id,
+                        clean_topic,
+                        clean_title,
+                        json.dumps(clean_pids, ensure_ascii=False),
+                        clean_ctx,
+                        json.dumps(clean_explained[:8], ensure_ascii=False),
+                        pref_mode,
+                        1 if is_sensitive else 0,
+                        now_iso,
+                        now_iso,
+                        source_request_id,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM memory_threads WHERE thread_id = ?", (thread_id,)
+                ).fetchone()
+                th = self._row_to_thread(row)
+                self._index_thread_row(conn, th)
+                return th, "saved"
+
+            merged_pids = list(dict.fromkeys([*matched.people_ids, *clean_pids]))
+            merged_explained = list(matched.already_explained)
+            seen_exp = {_norm_key(x) for x in merged_explained}
+            for item in clean_explained:
+                if _norm_key(item) not in seen_exp:
+                    merged_explained.append(item)
+                    seen_exp.add(_norm_key(item))
+            merged_explained = merged_explained[-8:]
+
+            new_pref = pref_mode if pref_mode != "unspecified" else matched.user_preference_mode
+            new_sensitive = matched.sensitive_for_greeting or is_sensitive
+
+            conn.execute(
+                """
+                UPDATE memory_threads
+                SET title = ?,
+                    people_ids_json = ?,
+                    last_known_context = ?,
+                    already_explained_json = ?,
+                    user_preference_mode = ?,
+                    sensitive_for_greeting = ?,
+                    last_discussed_at = ?,
+                    source_request_id = COALESCE(?, source_request_id),
+                    updated_at = ?
+                WHERE thread_id = ?
+                """,
+                (
+                    clean_title or matched.title,
+                    json.dumps(merged_pids, ensure_ascii=False),
+                    clean_ctx,
+                    json.dumps(merged_explained, ensure_ascii=False),
+                    new_pref,
+                    1 if new_sensitive else 0,
+                    now_iso,
+                    source_request_id,
+                    now_iso,
+                    matched.thread_id,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM memory_threads WHERE thread_id = ?", (matched.thread_id,)
+            ).fetchone()
+            th = self._row_to_thread(row)
+            self._index_thread_row(conn, th)
+            return th, "updated"
+
+    def mark_thread_resolved(
+        self,
+        thread_id: str,
+        *,
+        resolution_note: str = "",
+        resolve_linked_episodes: bool = True,
+    ) -> ThreadRecord:
+        """Mark an ongoing thread resolved and optionally resolve its active linked episodes."""
+        now_iso = _utc_now_iso()
+        note = _clean_text(resolution_note, max_len=160)
+        with self._mm._transaction() as conn:
+            row = conn.execute("SELECT * FROM memory_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Thread {thread_id!r} not found.")
+            existing = self._row_to_thread(row)
+            new_ctx = existing.last_known_context
+            if note and note.lower() not in new_ctx.lower():
+                new_ctx = _clean_text(f"{new_ctx} [Selesai: {note}]", max_len=360)
+
+            conn.execute(
+                """
+                UPDATE memory_threads
+                SET status = 'resolved', last_known_context = ?, updated_at = ?
+                WHERE thread_id = ?
+                """,
+                (new_ctx, now_iso, thread_id),
+            )
+            updated = self._row_to_thread(
+                conn.execute("SELECT * FROM memory_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+            )
+            self._index_thread_row(conn, updated)
+
+            if resolve_linked_episodes:
+                if existing.people_ids:
+                    placeholders = ",".join("?" for _ in existing.people_ids)
+                    ep_rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT e.episode_id FROM memory_episodes e
+                        JOIN memory_episode_people ep ON ep.episode_id = e.episode_id
+                        WHERE e.status = 'active' AND ep.person_id IN ({placeholders})
+                        """,
+                        list(existing.people_ids),
+                    ).fetchall()
+                else:
+                    ep_rows = conn.execute(
+                        "SELECT episode_id FROM memory_episodes WHERE status = 'active' AND topic = ?",
+                        (existing.topic,),
+                    ).fetchall()
+                for er in ep_rows:
+                    conn.execute(
+                        "UPDATE memory_episodes SET status = 'resolved', unresolved_context = NULL, updated_at = ? WHERE episode_id = ?",
+                        (now_iso, er["episode_id"]),
+                    )
+            return updated
+
+    def archive_thread(self, thread_id: str) -> bool:
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE memory_threads SET status = 'archived', updated_at = ? WHERE thread_id = ?",
+                (now_iso, thread_id),
+            )
+            if cur.rowcount:
+                self._sync_fts(conn, entity_id=thread_id, entity_type="thread", title="", body="", is_searchable=False)
+                return True
+            return False
+
+    def delete_thread(self, thread_id: str) -> bool:
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE memory_threads SET status = 'deleted', updated_at = ? WHERE thread_id = ?",
+                (now_iso, thread_id),
+            )
+            if cur.rowcount:
+                self._sync_fts(conn, entity_id=thread_id, entity_type="thread", title="", body="", is_searchable=False)
+                return True
+            return False
+
+    def retire_stale_threads(
+        self,
+        *,
+        max_age_days: int = 21,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        """Retire inactive ongoing threads into searchable ``historical`` status."""
+        now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        cutoff_iso = (now_dt - timedelta(days=max(1, int(max_age_days)))).isoformat(timespec="microseconds")
+        now_iso = now_dt.isoformat(timespec="microseconds")
+        with self._mm._transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE memory_threads
+                SET status = 'historical', updated_at = ?
+                WHERE status = 'ongoing' AND last_discussed_at < ?
+                """,
+                (now_iso, cutoff_iso),
+            )
+            return cur.rowcount
+
+    def list_threads(
+        self,
+        *,
+        status: str = "ongoing",
+        limit: int = 50,
+    ) -> list[ThreadRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        else:
+            clauses.append("status != 'deleted'")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._mm._transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM memory_threads
+                {where_sql}
+                ORDER BY last_discussed_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [self._row_to_thread(r) for r in rows]
+
+    def list_greeting_safe_threads(self, limit: int = 3) -> list[ThreadRecord]:
+        """Return ONLY ongoing non-sensitive threads safe for a warm greeting."""
+        ongoing = self.list_threads(status="ongoing", limit=20)
+        safe: list[ThreadRecord] = []
+        with self._mm._transaction() as conn:
+            for th in ongoing:
+                if th.sensitive_for_greeting:
+                    continue
+                if self._is_thread_greeting_sensitive(
+                    conn,
+                    topic=th.topic,
+                    title=th.title,
+                    context=th.last_known_context,
+                    people_ids=th.people_ids,
+                ):
+                    continue
+                safe.append(th)
+                if len(safe) >= max(1, int(limit)):
+                    break
+        return safe
+
+    # ------------------------------------------------------------------
+    # 5. Sensitive Memory & Address Protection (DPAPI Encrypted at Rest)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_sensitive_meta(row: sqlite3.Row) -> SensitiveRecordMeta:
+        scheme = str(row["encryption_scheme"])
+        return SensitiveRecordMeta(
+            record_id=str(row["record_id"]),
+            record_type=str(row["record_type"]),
+            label=str(row["label"]),
+            encryption_scheme=scheme,
+            masked_preview=f"[Terenkripsi lokal • {scheme}]",
+            explicit_user_request=bool(int(row["explicit_user_request"])),
+            source_request_id=row["source_request_id"],
+            status=str(row["status"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def save_sensitive_record(
+        self,
+        *,
+        record_type: str,
+        label: str,
+        plaintext_value: str,
+        explicit_user_request: bool,
+        source_request_id: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> SensitiveRecordMeta:
+        """Encrypt and save a sensitive personal record (explicit request ONLY).
+
+        - Hard-blocks passwords, API keys, PINs, OTPs, bank/card/NIK secrets.
+        - Rejects casual mentions where ``explicit_user_request`` is False.
+        - Fails closed with ``SensitiveCryptoUnavailableError`` if OS DPAPI is
+          unavailable — NEVER stores sensitive values in plaintext.
+        """
+        from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+        rtype = (record_type or "").strip().lower()
+        if rtype not in VALID_SENSITIVE_RECORD_TYPES:
+            raise MemoryPolicyRejectedError(
+                "invalid_sensitive_type",
+                f"Jenis informasi sensitif tidak didukung: {record_type!r}.",
+            )
+
+        if not explicit_user_request:
+            raise MemoryPolicyRejectedError(
+                "explicit_request_required",
+                "Informasi sensitif seperti alamat hanya disimpan jika diminta secara eksplisit.",
+            )
+
+        clean_label = _clean_text(label or rtype, max_len=80)
+        clean_value = _clean_text(plaintext_value, max_len=280)
+        if len(clean_value) < 4:
+            raise MemoryPolicyRejectedError("invalid_sensitive_value", "Nilai informasi terlalu pendek.")
+
+        # NEVER store credentials, API keys, PINs, financial IDs, or clinical diagnoses
+        for txt in (clean_label, clean_value):
+            violation = self.policy.contains_sensitive_or_prohibited_content(txt)
+            if violation is not None:
+                raise MemoryPolicyRejectedError(violation[0], violation[1])
+
+        # Fail-closed OS DPAPI encryption (raises SensitiveCryptoUnavailableError if unavailable)
+        encrypted_blob, scheme = self._vault.encrypt_text(clean_value)
+        now_iso = _utc_now_iso(now_utc)
+
+        with self._mm._transaction() as conn:
+            # Update existing active record with same type + label instead of duplicating
+            existing = conn.execute(
+                """
+                SELECT record_id FROM memory_sensitive_records
+                WHERE status = 'active' AND record_type = ? AND LOWER(label) = LOWER(?)
+                LIMIT 1
+                """,
+                (rtype, clean_label),
+            ).fetchone()
+
+            if existing is not None:
+                rec_id = str(existing["record_id"])
+                conn.execute(
+                    """
+                    UPDATE memory_sensitive_records
+                    SET encrypted_value = ?,
+                        encryption_scheme = ?,
+                        explicit_user_request = 1,
+                        source_request_id = COALESCE(?, source_request_id),
+                        updated_at = ?
+                    WHERE record_id = ?
+                    """,
+                    (encrypted_blob, scheme, source_request_id, now_iso, rec_id),
+                )
+            else:
+                rec_id = str(uuid.uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO memory_sensitive_records (
+                        record_id, record_type, label, encrypted_value, encryption_scheme,
+                        explicit_user_request, source_request_id, status, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 1, ?, 'active', ?, ?)
+                    """,
+                    (
+                        rec_id,
+                        rtype,
+                        clean_label,
+                        encrypted_blob,
+                        scheme,
+                        source_request_id,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM memory_sensitive_records WHERE record_id = ?", (rec_id,)
+            ).fetchone()
+            return self._row_to_sensitive_meta(row)
+
+    def list_sensitive_records(self, *, include_deleted: bool = False) -> list[SensitiveRecordMeta]:
+        """List metadata of encrypted sensitive records (NEVER returns plaintext)."""
+        where_sql = "" if include_deleted else "WHERE status = 'active'"
+        with self._mm._transaction() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM memory_sensitive_records {where_sql} ORDER BY updated_at DESC"
+            ).fetchall()
+            return [self._row_to_sensitive_meta(r) for r in rows]
+
+    def reveal_sensitive_record(self, record_id: str) -> Optional[str]:
+        """Decrypt a single active sensitive record on explicit local demand."""
+        with self._mm._transaction() as conn:
+            row = conn.execute(
+                "SELECT encrypted_value, encryption_scheme FROM memory_sensitive_records WHERE record_id = ? AND status = 'active'",
+                (record_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._vault.decrypt_text(
+                str(row["encrypted_value"]),
+                scheme=str(row["encryption_scheme"]),
+            )
+
+    def get_active_sensitive_value(self, record_type: str) -> Optional[tuple[str, str]]:
+        """Decrypt the most recent active record of ``record_type`` when directly needed."""
+        with self._mm._transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT label, encrypted_value, encryption_scheme
+                FROM memory_sensitive_records
+                WHERE record_type = ? AND status = 'active'
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (record_type.strip().lower(),),
+            ).fetchone()
+            if row is None:
+                return None
+            plaintext = self._vault.decrypt_text(
+                str(row["encrypted_value"]),
+                scheme=str(row["encryption_scheme"]),
+            )
+            return str(row["label"]), plaintext
+
+    def update_sensitive_record(
+        self,
+        record_id: str,
+        *,
+        label: Optional[str] = None,
+        plaintext_value: Optional[str] = None,
+    ) -> SensitiveRecordMeta:
+        from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM memory_sensitive_records WHERE record_id = ? AND status = 'active'",
+                (record_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Sensitive record {record_id!r} not found.")
+
+            new_label = _clean_text(label, 80) if label is not None else str(row["label"])
+            new_blob = str(row["encrypted_value"])
+            new_scheme = str(row["encryption_scheme"])
+
+            if plaintext_value is not None:
+                clean_val = _clean_text(plaintext_value, 280)
+                if len(clean_val) < 4:
+                    raise MemoryPolicyRejectedError("invalid_sensitive_value", "Nilai informasi terlalu pendek.")
+                v = self.policy.contains_sensitive_or_prohibited_content(clean_val)
+                if v is not None:
+                    raise MemoryPolicyRejectedError(v[0], v[1])
+                new_blob, new_scheme = self._vault.encrypt_text(clean_val)
+
+            conn.execute(
+                """
+                UPDATE memory_sensitive_records
+                SET label = ?, encrypted_value = ?, encryption_scheme = ?, updated_at = ?
+                WHERE record_id = ?
+                """,
+                (new_label, new_blob, new_scheme, now_iso, record_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM memory_sensitive_records WHERE record_id = ?", (record_id,)
+            ).fetchone()
+            return self._row_to_sensitive_meta(updated)
+
+    def delete_sensitive_record(self, record_id: str) -> bool:
+        """Permanently delete an encrypted sensitive record from local SQLite."""
+        with self._mm._transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM memory_sensitive_records WHERE record_id = ?",
+                (record_id,),
+            )
+            return cur.rowcount > 0
+
+    def delete_all_sensitive_records(self) -> int:
+        """Permanently delete ALL sensitive records separately from normal memories."""
+        with self._mm._transaction() as conn:
+            cur = conn.execute("DELETE FROM memory_sensitive_records")
+            return cur.rowcount
+
+    def get_private_terms_for_sanitization(self) -> list[str]:
+        """Collect local private terms (names, people, sensitive values) for RAG outbound stripping."""
+        terms: list[str] = []
+        seen: set[str] = set()
+
+        def _add(val: Optional[str]) -> None:
+            cleaned = (val or "").strip()
+            if len(cleaned) >= 3 and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                terms.append(cleaned)
+
+        # User profile full/preferred names
+        _add(self.get_full_name())
+        _add(self.get_preferred_addressing_name())
+
+        # People names and aliases
+        for p in self.list_people(status="active", limit=100):
+            _add(p.canonical_name)
+            for a in p.aliases:
+                _add(a)
+
+        # Decrypted sensitive values (used ONLY locally for outbound leak prevention)
+        for meta in self.list_sensitive_records(include_deleted=False):
+            try:
+                val = self.reveal_sensitive_record(meta.record_id)
+                _add(val)
+            except SensitiveCryptoUnavailableError:
+                pass
+
+        return terms
+
+    # ------------------------------------------------------------------
+    # 6. Full-text Longitudinal Search (FTS5 + fallback)
+    # ------------------------------------------------------------------
+
+    def search_longitudinal(
+        self,
+        query: str,
+        *,
+        limit: int = 8,
+    ) -> dict[str, list[Any]]:
+        """Search across active people, episodes, and ongoing/historical threads."""
+        tokens = _tokenize_fts(query)
+        result: dict[str, list[Any]] = {"people": [], "episodes": [], "threads": []}
+        if not tokens:
+            return result
+
+        with self._mm._transaction() as conn:
+            matched_ids: dict[str, list[str]] = {"person": [], "episode": [], "thread": []}
+            if self._mm.fts5_available:
+                fts_expr = " OR ".join(f"{tok}*" for tok in tokens[:8])
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT entity_id, entity_type, bm25(memory_longitudinal_fts) AS rank
+                        FROM memory_longitudinal_fts
+                        WHERE memory_longitudinal_fts MATCH ?
+                        ORDER BY rank ASC
+                        LIMIT ?
+                        """,
+                        (fts_expr, max(6, int(limit) * 3)),
+                    ).fetchall()
+                    for r in rows:
+                        et = str(r["entity_type"])
+                        eid = str(r["entity_id"])
+                        if et in matched_ids and eid not in matched_ids[et]:
+                            matched_ids[et].append(eid)
+                except sqlite3.Error:
+                    pass
+
+            # Hydrate FTS hits
+            for pid in matched_ids["person"][:limit]:
+                r = conn.execute(
+                    "SELECT * FROM memory_people WHERE person_id = ? AND status = 'active'", (pid,)
+                ).fetchone()
+                if r is not None:
+                    result["people"].append(self._row_to_person(r))
+
+            for eid in matched_ids["episode"][:limit]:
+                r = conn.execute(
+                    "SELECT * FROM memory_episodes WHERE episode_id = ? AND status IN ('active', 'resolved')",
+                    (eid,),
+                ).fetchone()
+                if r is not None:
+                    result["episodes"].append(self._hydrate_episode(conn, r))
+
+            for tid in matched_ids["thread"][:limit]:
+                r = conn.execute(
+                    "SELECT * FROM memory_threads WHERE thread_id = ? AND status IN ('ongoing', 'resolved', 'historical')",
+                    (tid,),
+                ).fetchone()
+                if r is not None:
+                    result["threads"].append(self._row_to_thread(r))
+
+        # Fallback substring search if FTS returned nothing
+        if not result["people"] and not result["episodes"] and not result["threads"]:
+            for tok in tokens[:4]:
+                if len(tok) < 3:
+                    continue
+                for p in self.list_people(status="active", search_query=tok, limit=limit):
+                    if p not in result["people"]:
+                        result["people"].append(p)
+                for ep in self.list_episodes(status="non_deleted", search_query=tok, limit=limit):
+                    if ep not in result["episodes"]:
+                        result["episodes"].append(ep)
+
+        result["people"] = result["people"][:limit]
+        result["episodes"] = result["episodes"][:limit]
+        result["threads"] = result["threads"][:limit]
+        return result

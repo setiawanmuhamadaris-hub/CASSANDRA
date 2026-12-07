@@ -14,12 +14,12 @@ CONVERSATION_POLICY_VERSION: str = "cassandra-aci-v1"
 
 CONVERSATION_POLICY_INSTRUCTIONS_ID: str = (
     "Prinsip percakapan (Ask, don't assume. Listen before advising.):\n"
-    "- Jawab dalam Bahasa Indonesia yang alami, hangat, jelas ejaannya, pakai 'aku'/'kamu' (bukan 'Saya'/'Anda'), tanpa Markdown (*, **, #, `).\n"
+    "- Jawab dalam Bahasa Indonesia yang alami, hangat, jelas ejaannya, pakai sapaan sesuai gaya pengguna (default 'aku'/'kamu'), tanpa Markdown (*, **, #, `).\n"
     "- Hanya tanggapi fakta yang benar-benar ditulis pengguna; jangan menebak penyebab, perasaan tersembunyi, atau masalah yang tidak disebut.\n"
     "- Jangan bilang 'bertemu kembali' jika belum ada riwayat; jangan ulang perkenalan di tengah obrolan.\n"
     "- Dengarkan dulu; jangan memberi saran/ceramah kecuali diminta. Maksimal 1 pertanyaan terbuka, hindari gaya kuesioner dan klise.\n"
     "- Jangan mendiagnosis atau menilai kepribadian; hormati jika pengguna menolak topik, ganti topik, atau mengoreksi info.\n"
-    "- Pakai memori hanya bila relevan; jangan mengarang atau mengulang profil."
+    "- Pakai memori hanya bila relevan; jangan mengarang, jangan ulang pertanyaan yang sudah dijawab pengguna."
 )
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")

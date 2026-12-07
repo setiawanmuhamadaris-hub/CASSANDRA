@@ -28,6 +28,7 @@ data/evaluations/*
 *.sqlite
 *.sqlite3
 data/cassandra.db*
+data/backups/
 data/feedback/exports/
 data/monitoring/
 

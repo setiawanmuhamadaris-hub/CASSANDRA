@@ -47,7 +47,10 @@ class PersonalFactIntent(str, Enum):
     IDENTITY_CORRECTION = "identity_correction"
     COMBINED_IDENTITY_LOOKUP = "combined_identity_lookup"
     ASSISTANT_IDENTITY_LOOKUP = "assistant_identity_lookup"
+    FULL_NAME_LOOKUP = "full_name_lookup"
+    PREFERRED_NAME_LOOKUP = "preferred_name_lookup"
     PERSONAL_NAME_LOOKUP = "personal_name_lookup"
+    SENSITIVE_ADDRESS_LOOKUP = "sensitive_address_lookup"
     PERSONAL_IDENTITY_SUMMARY = "personal_identity_summary"
     EDUCATION_INSTITUTION_LOOKUP = "education_institution_lookup"
     EDUCATION_MAJOR_LOOKUP = "education_major_lookup"
@@ -61,7 +64,10 @@ INTENT_TO_MEMORY_KEYS: dict[PersonalFactIntent, tuple[str, ...]] = {
     PersonalFactIntent.IDENTITY_CORRECTION: ("profile.name",),
     PersonalFactIntent.COMBINED_IDENTITY_LOOKUP: ("profile.name",),
     PersonalFactIntent.ASSISTANT_IDENTITY_LOOKUP: (),
-    PersonalFactIntent.PERSONAL_NAME_LOOKUP: ("profile.name",),
+    PersonalFactIntent.FULL_NAME_LOOKUP: ("profile.full_name", "profile.name"),
+    PersonalFactIntent.PREFERRED_NAME_LOOKUP: ("profile.preferred_name", "profile.name"),
+    PersonalFactIntent.PERSONAL_NAME_LOOKUP: ("profile.preferred_name", "profile.name"),
+    PersonalFactIntent.SENSITIVE_ADDRESS_LOOKUP: ("sensitive.home_address",),
     PersonalFactIntent.PERSONAL_IDENTITY_SUMMARY: (
         "profile.name",
         "profile.location",
@@ -142,6 +148,39 @@ _ASSISTANT_IDENTITY_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 # --- Direct user personal fact patterns (allow natural conversational preambles) ---
 
+_FULL_NAME_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:sebut(?:in|kan)?\s+(?:siapa\s+)?nama\s+lengkap(?:ku|\s+(?:saya|aku))"
+        r"|siapa\s+nama\s+lengkap(?:ku|\s+(?:saya|aku))"
+        r"|nama\s+lengkap(?:ku|\s+(?:saya|aku))\s+siapa"
+        r"|(?:kamu\s+)?(?:masih\s+)?(?:ingat|tahu|tau)\s+nama\s+lengkap(?:ku|\s+(?:saya|aku))"
+        r"|what(?:'s|\s+is)\s+my\s+full\s+name)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_PREFERRED_NAME_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:nama\s+panggilan(?:ku|\s+(?:saya|aku))\s+(?:siapa|apa)"
+        r"|(?:siapa|apa)\s+nama\s+panggilan(?:ku|\s+(?:saya|aku))"
+        r"|sebut(?:in|kan)?\s+nama\s+panggilan(?:ku|\s+(?:saya|aku))"
+        r"|kamu\s+(?:harus|biasa|sebaiknya)?\s*(?:mang?gil|panggil)\s+(?:aku|saya)\s+(?:apa|siapa)"
+        r"|what\s+should\s+you\s+call\s+me)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_SENSITIVE_ADDRESS_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:(?:apa|di\s*mana)\s+alamat(?:\s+rumah)?(?:ku|\s+(?:saya|aku))(?:\s+yang\s+(?:pernah\s+)?(?:ku|aku|saya)\s*simpan)?"
+        r"|alamat(?:\s+rumah)?(?:ku|\s+(?:saya|aku))(?:\s+yang\s+(?:ku|aku|saya)?\s*simpan)?\s+(?:apa|di\s*mana)"
+        r"|sebut(?:in|kan)?\s+alamat(?:\s+rumah)?(?:ku|\s+(?:saya|aku))?(?:\s+yang\s+(?:pernah\s+)?(?:ku|aku|saya)?\s*simpan)?"
+        r"|kamu\s+(?:masih\s+)?(?:ingat|simpan|tahu)\s+alamat(?:\s+rumah)?(?:ku|\s+(?:saya|aku))"
+        r"|what(?:'s|\s+is)\s+my\s+(?:saved\s+|home\s+)?address)\b",
+        re.IGNORECASE,
+    ),
+)
+
 _NAME_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
     # "sebutin namaku", "coba sebutin namaku", "Test pengetahuanmu dulu nih, coba sebutin namaku."
     re.compile(
@@ -174,7 +213,8 @@ _INSTITUTION_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:(?:aku|saya)\s+(?:kuliah|studi|belajar)\s+di\s*mana"
         r"|di\s*mana\s+(?:aku|saya)\s+kuliah"
-        r"|(?:sebut(?:in|kan)?\s+)?(?:nama\s+)?(?:kampus|universitas|univ|institusi)(?:ku|\s+(?:saya|aku))(?:\s+(?:apa|di\s*mana))?"
+        r"|sebut(?:in|kan)?\s+(?:nama\s+)?(?:kampus|universitas|univ|institusi)(?:ku|\s+(?:saya|aku))"
+        r"|(?:nama\s+)?(?:kampus|universitas|univ|institusi)(?:ku|\s+(?:saya|aku))\s+(?:apa|di\s*mana)"
         r"|(?:apa|di\s*mana)\s+(?:nama\s+)?(?:kampus|universitas|univ)(?:ku|\s+(?:saya|aku))"
         r"|where\s+do\s+i\s+study"
         r"|what\s+(?:university|college|school)\s+do\s+i\s+(?:attend|go\s+to))\b",
@@ -292,6 +332,9 @@ class PersonalFactResolver:
             (PersonalFactIntent.IDENTITY_CORRECTION, _IDENTITY_CORRECTION_PATTERNS),
             (PersonalFactIntent.COMBINED_IDENTITY_LOOKUP, _COMBINED_IDENTITY_PATTERNS),
             (PersonalFactIntent.ASSISTANT_IDENTITY_LOOKUP, _ASSISTANT_IDENTITY_PATTERNS),
+            (PersonalFactIntent.FULL_NAME_LOOKUP, _FULL_NAME_LOOKUP_PATTERNS),
+            (PersonalFactIntent.PREFERRED_NAME_LOOKUP, _PREFERRED_NAME_LOOKUP_PATTERNS),
+            (PersonalFactIntent.SENSITIVE_ADDRESS_LOOKUP, _SENSITIVE_ADDRESS_LOOKUP_PATTERNS),
             (PersonalFactIntent.PERSONAL_NAME_LOOKUP, _NAME_LOOKUP_PATTERNS),
             (PersonalFactIntent.PERSONAL_IDENTITY_SUMMARY, _IDENTITY_SUMMARY_PATTERNS),
             (PersonalFactIntent.EDUCATION_INSTITUTION_LOOKUP, _INSTITUTION_LOOKUP_PATTERNS),
@@ -486,13 +529,136 @@ class PersonalFactResolver:
                 status="resolved",
             )
 
-        # 1. Name lookup
-        if intent == PersonalFactIntent.PERSONAL_NAME_LOOKUP:
-            items = self._get_verified_active_items(
+        # 1A. Full legal name lookup ("siapa nama lengkapku?")
+        if intent == PersonalFactIntent.FULL_NAME_LOOKUP:
+            full_items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.full_name",
+            )
+            if full_items:
+                val = full_items[0].memory_value.strip()
+                mids = (full_items[0].memory_id,)
+                self._record_access(mids, request_id)
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=(val,),
+                    memory_ids=mids,
+                    response_text=f"Nama lengkapmu yang tersimpan adalah {val}.",
+                    status="resolved",
+                )
+            # Fall back ONLY if profile.name has a multi-word name
+            legacy = self._get_verified_active_items(
                 now_dt=now_dt,
                 category=MemoryCategory.PROFILE.value,
                 memory_key="profile.name",
             )
+            if legacy and len(legacy[0].memory_value.strip().split()) >= 2:
+                val = legacy[0].memory_value.strip()
+                mids = (legacy[0].memory_id,)
+                self._record_access(mids, request_id)
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=(val,),
+                    memory_ids=mids,
+                    response_text=f"Nama lengkapmu yang tersimpan adalah {val}.",
+                    status="resolved",
+                )
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                response_text="Aku belum menyimpan nama lengkapmu di memori lokal saat ini.",
+                status="unknown",
+            )
+
+        # 1B. Preferred calling name lookup ("nama panggilanku siapa?" / "kamu harus manggil aku apa?")
+        if intent == PersonalFactIntent.PREFERRED_NAME_LOOKUP:
+            pref_items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.preferred_name",
+            )
+            if not pref_items:
+                pref_items = self._get_verified_active_items(
+                    now_dt=now_dt,
+                    category=MemoryCategory.PROFILE.value,
+                    memory_key="profile.name",
+                )
+            if not pref_items:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    response_text="Aku belum menyimpan nama panggilanmu di memori lokal saat ini.",
+                    status="unknown",
+                )
+            val = pref_items[0].memory_value.strip()
+            mids = (pref_items[0].memory_id,)
+            self._record_access(mids, request_id)
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=(val,),
+                memory_ids=mids,
+                response_text=f"Nama panggilanmu {val}.",
+                status="resolved",
+            )
+
+        # 1C. Explicitly saved sensitive home address lookup (DPAPI decrypt on direct demand ONLY)
+        if intent == PersonalFactIntent.SENSITIVE_ADDRESS_LOOKUP:
+            try:
+                sens = self._manager.longitudinal.get_active_sensitive_value("home_address")
+            except Exception as exc:
+                logger.warning("Sensitive address lookup unavailable: %s", exc)
+                sens = None
+            if sens is None:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    response_text=(
+                        "Aku belum menyimpan alamat rumahmu di memori lokal. "
+                        "Kalau kamu mau aku menyimpannya secara terenkripsi di perangkat ini, "
+                        "cukup bilang secara langsung."
+                    ),
+                    status="unknown",
+                )
+            label, plaintext_addr = sens
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                resolved_values=(plaintext_addr,),
+                memory_ids=(),
+                response_text=f"{label} yang tersimpan secara terenkripsi di memori lokal adalah {plaintext_addr}.",
+                status="resolved",
+            )
+
+        # 1. Name lookup (prefers profile.preferred_name over legacy profile.name)
+        if intent == PersonalFactIntent.PERSONAL_NAME_LOOKUP:
+            items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.preferred_name",
+            )
+            if not items:
+                items = self._get_verified_active_items(
+                    now_dt=now_dt,
+                    category=MemoryCategory.PROFILE.value,
+                    memory_key="profile.name",
+                )
+            if not items:
+                items = self._get_verified_active_items(
+                    now_dt=now_dt,
+                    category=MemoryCategory.PROFILE.value,
+                    memory_key="profile.full_name",
+                )
             if not items:
                 return PersonalFactResolution(
                     matched=True,

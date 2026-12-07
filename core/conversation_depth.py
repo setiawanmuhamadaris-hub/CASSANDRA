@@ -256,6 +256,16 @@ _COMPLEX_TECHNICAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_LONGITUDINAL_REF_RE = re.compile(
+    r"\b(?:dia|orang\s+itu|si\s+dia|doi|mantan(?:ku)?|pacar(?:ku)?|pasangan(?:ku)?|teman(?:ku)?"
+    r"|rekan\s+kerja|kemarin|minggu\s+lalu|cerita(?:ku|\s+kemarin)?|chat\s+aku|nelpon|ketemu"
+    r"|baikan|putus|debat|alamat(?:\s+rumah)?(?:ku)?)\b",
+    re.IGNORECASE,
+)
+
+_GUE_LO_CUE_RE = re.compile(r"\b(?:gue|gw|gua|lo|lu|elu)\b", re.IGNORECASE)
+_FORMAL_SAYA_ANDA_CUE_RE = re.compile(r"\b(?:saya\b.*\banda\b|\banda\b.*\bsaya\b|selamat\s+(?:pagi|siang|sore|malam)\s+cassandra,\s+saya)\b", re.IGNORECASE)
+
 
 def _word_count(text: str) -> int:
     return len(re.findall(r"[A-Za-z0-9']+", text or ""))
@@ -304,6 +314,41 @@ def _prior_history_was_reflective_or_deep(
     return False
 
 
+def _resolve_turn_pronoun_guidance(
+    user_message: str,
+    *,
+    explicit_style: str = "auto_mirror",
+    preferred_name: Optional[str] = None,
+) -> str:
+    """Resolve natural Indonesian pronoun/register guidance without locking from 1 turn."""
+    style = (explicit_style or "auto_mirror").strip()
+    if style == "gue-lo":
+        base = "Gunakan gaya santai akrab 'gue'/'lo' sesuai preferensi pengguna."
+    elif style == "saya-Anda":
+        base = "Gunakan gaya sopan dan rapi 'saya'/'Anda' sesuai preferensi pengguna."
+    elif style == "name_based" and preferred_name:
+        base = f"Sapa pengguna menggunakan nama '{preferred_name}' secara natural tanpa kaku."
+    elif style == "neutral":
+        base = "Gunakan gaya bahasa Indonesia yang netral, sopan, dan alami."
+    elif style == "aku-kamu":
+        base = "Gunakan sapaan hangat 'aku'/'kamu' sesuai preferensi pengguna."
+    else:
+        # auto_mirror: gently match user's current register without forcing permanent lock
+        if _GUE_LO_CUE_RE.search(user_message or ""):
+            base = "Pengguna memakai gaya santai 'gue/lo'; balas santai senada ('gue/lo' atau 'aku/kamu' yang rileks)."
+        elif _FORMAL_SAYA_ANDA_CUE_RE.search(user_message or ""):
+            base = "Pengguna memakai gaya formal 'saya/Anda'; balas sopan dan hangat senada."
+        else:
+            base = "Gunakan sapaan hangat dan santai 'aku'/'kamu' (hindari nada kaku)."
+
+    if preferred_name:
+        base += (
+            f" Jika menyapa nama pengguna, gunakan nama panggilan '{preferred_name}' "
+            "(jangan memanggil dengan nama lengkap resmi kecuali diminta)."
+        )
+    return base
+
+
 def _build_turn_instruction_block(
     *,
     level: ConversationLevel,
@@ -316,6 +361,7 @@ def _build_turn_instruction_block(
     has_history: bool,
     topic_shifted: bool,
     memory_contradiction_detected: bool,
+    pronoun_guidance: str = "",
 ) -> str:
     """Build a compact, concrete per-turn directive card for Qwen3.5-2B."""
     level_labels = {
@@ -396,10 +442,12 @@ def _build_turn_instruction_block(
         f"- Gaya interaksi: {style_rules[interaction_style]}",
         f"- Pertanyaan (maksimal {max_questions} tanda tanya): {question_rules[question_strategy]}",
     ]
+    if pronoun_guidance:
+        lines.append(f"- Gaya sapaan: {pronoun_guidance}")
     if is_first_meeting:
         lines.append(
-            "- Status perkenalan: Ini interaksi pertama. Gunakan 'aku' (bukan 'Saya'), "
-            "sapa hangat untuk kenalan pertama, dan jangan pernah bilang 'bertemu kembali'."
+            "- Status perkenalan: Ini interaksi pertama. Sapa hangat untuk kenalan pertama, "
+            "dan jangan pernah bilang 'bertemu kembali'."
         )
     elif has_history:
         lines.append(
@@ -462,11 +510,26 @@ class ConversationDepthController:
         is_first_meeting = (not has_history) and (not has_known_user_history)
 
         prefs = {str(k).lower(): str(v).lower() for k, v in (user_preferences or {}).items()}
+        raw_prefs = {str(k).lower(): str(v) for k, v in (user_preferences or {}).items()}
         prefers_brief = any(
             tok in prefs.get("preference.response_length", "")
             for tok in ("singkat", "ringkas", "pendek", "padat", "to the point", "brief", "concise")
         )
         prefers_listening = bool(prefs.get("preference.listening_first"))
+        pronoun_style = raw_prefs.get("preference.pronoun_style", "auto_mirror").strip() or "auto_mirror"
+        preferred_name = raw_prefs.get("_preferred_name", "").strip() or None
+        known_names_raw = raw_prefs.get("_known_person_names", "").strip()
+        known_person_names = [n.strip() for n in known_names_raw.split("|") if len(n.strip()) >= 2]
+        mentions_known_person = any(
+            re.search(rf"(?<!\w){re.escape(nm)}(?!\w)", text, re.IGNORECASE)
+            for nm in known_person_names
+        )
+        has_longitudinal_ref = mentions_known_person or bool(_LONGITUDINAL_REF_RE.search(text))
+        pronoun_guidance = _resolve_turn_pronoun_guidance(
+            text,
+            explicit_style=pronoun_style,
+            preferred_name=preferred_name,
+        )
 
         explicit_brief = bool(_BRIEF_OVERRIDE_RE.search(text))
         memory_contradiction = bool(_MEMORY_CONTRADICTION_RE.search(text))
@@ -509,6 +572,7 @@ class ConversationDepthController:
                 has_history=has_history,
                 topic_shifted=topic_shifted,
                 memory_contradiction_detected=memory_contradiction,
+                pronoun_guidance=pronoun_guidance,
             )
             temp_cap = 0.60 if level == ConversationLevel.DEEP_TALK else 0.50
             return ConversationStrategy(
@@ -760,7 +824,8 @@ class ConversationDepthController:
             )
 
         # 15. Short casual remark ("Wkwk baru bangun siang nih.", "Oke sip") -> Level 0 Casual
-        if words <= 9 and (
+        # IMPORTANT: Do NOT disable memory retrieval if the short remark references a known person or ongoing story!
+        if words <= 9 and not has_longitudinal_ref and (
             _CASUAL_SHORT_RE.match(text)
             or (not _prior_history_was_reflective_or_deep(sanitized_history) and "?" not in text)
         ):

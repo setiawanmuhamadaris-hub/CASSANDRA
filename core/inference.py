@@ -619,7 +619,7 @@ class InferenceEngine:
         return self._conversation_controller
 
     def _read_user_preferences_and_familiarity(self) -> tuple[dict[str, str], bool]:
-        """Read active preference memories & prior familiarity flag safely (read-only)."""
+        """Read active preference memories, preferred name, & prior familiarity flag safely."""
         prefs: dict[str, str] = {}
         has_known_history = False
         if self._memory_retriever is None or not hasattr(self._memory_retriever, "manager"):
@@ -634,6 +634,26 @@ class InferenceEngine:
                     val = str(getattr(item, "memory_value", "") or "").strip()
                     if key and val:
                         prefs[key] = val
+            if hasattr(mgr, "longitudinal"):
+                store = mgr.longitudinal
+                pref_name = store.get_preferred_addressing_name()
+                if pref_name:
+                    prefs["_preferred_name"] = pref_name
+                if "preference.pronoun_style" not in prefs:
+                    prefs["preference.pronoun_style"] = store.get_pronoun_style()
+                people = store.list_people(status="active", limit=30)
+                if people:
+                    has_known_history = True
+                    names: list[str] = []
+                    for p in people:
+                        names.append(p.canonical_name)
+                        names.extend(p.aliases)
+                    prefs["_known_person_names"] = "|".join(dict.fromkeys(names))
+                if not has_known_history and (
+                    store.list_episodes(status="non_deleted", limit=1)
+                    or store.list_threads(status="all", limit=1)
+                ):
+                    has_known_history = True
         except Exception as exc:
             logger.debug("Could not read user conversation preferences safely: %s", exc)
         return prefs, has_known_history
@@ -910,6 +930,7 @@ class InferenceEngine:
                         request_id=request_id,
                         max_context_tokens=self._max_memory_context_tokens,
                         tokenizer=tokenizer,
+                        history=history,
                     )
                     if retrieval.context_block:
                         memory_context_block = retrieval.context_block
@@ -1339,6 +1360,7 @@ class InferenceEngine:
         strategy = self._decide_conversation_strategy(cleaned_message, history=history)
         memory_context_block: Optional[str] = None
         retrieved_memory_ids: tuple[str, ...] = ()
+        turn_guidance = strategy.instruction_block
         if self._memory_retriever is not None and strategy.memory_relevance_allowed:
             try:
                 retrieval = self._memory_retriever.retrieve(
@@ -1346,16 +1368,85 @@ class InferenceEngine:
                     request_id=request_id,
                     max_context_tokens=self._max_memory_context_tokens,
                     tokenizer=None,
+                    history=history,
                 )
                 if retrieval.context_block:
                     memory_context_block = retrieval.context_block
                     retrieved_memory_ids = retrieval.memory_ids
+                if getattr(retrieval, "ambiguous_entity", False):
+                    cands = getattr(retrieval, "ambiguous_candidates", ())
+                    if len(cands) >= 2:
+                        opts = " atau ".join(
+                            getattr(c, "display_label", str(c)) for c in cands[:3]
+                        )
+                        clarify_text = (
+                            f"Biar aku nggak salah tangkap, maksudmu {opts}?"
+                        )
+                        elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
+                        safe_log(
+                            status="success",
+                            latency_ms=elapsed_ms,
+                            device="memory_local",
+                            log_model_id=active_model_id,
+                            log_backend="llama.cpp",
+                            log_runtime_version=llama.runtime_version,
+                            log_model_sha256=llama.model_sha256,
+                        )
+                        return InferenceResult(
+                            response_text=clarify_text,
+                            latency_ms=round(elapsed_ms, 2),
+                            prompt_tokens=0,
+                            generated_tokens=0,
+                            peak_vram_mb=None,
+                            used_model=False,
+                            safety_action=assessment.action,
+                            risk_level=assessment.risk_level,
+                            thinking_disabled=True,
+                            model_id=active_model_id,
+                            device="memory_local",
+                            dtype=llama.dtype_name,
+                            post_safety_override=False,
+                            request_id=request_id,
+                            adapter_sha256=None,
+                            tokens_per_second=None,
+                            retrieved_memory_ids=retrieved_memory_ids,
+                            resolution_source="personal_memory",
+                            runtime_backend="llama.cpp",
+                            runtime_version=llama.runtime_version,
+                            model_sha256=llama.model_sha256,
+                            conversation_level=strategy.conversation_level.value,
+                            response_length_mode=strategy.response_length.value,
+                            interaction_style=strategy.interaction_style.value,
+                            question_strategy=strategy.question_strategy.value,
+                        )
+                    if getattr(retrieval, "clarification_hint", None):
+                        turn_guidance += (
+                            "\n- PENTING (KLARIFIKASI AMBIGUITAS): "
+                            f"{retrieval.clarification_hint} "
+                            "Sebutkan pilihan kandidat secara singkat dalam 1 pertanyaan klarifikasi."
+                        )
+                elif getattr(retrieval, "resolved_people", ()) or getattr(
+                    retrieval, "retrieved_episodes", ()
+                ):
+                    turn_guidance += (
+                        "\n- KONTINUITAS MEMORI LONGITUDINAL: Pesan pengguna terhubung dengan orang/cerita "
+                        "terverifikasi di REFERENSI DATA PENGGUNA. Tunjukkan bahwa kamu mengingat konteks "
+                        "sebelumnya secara natural (misalnya menyebut nama orang atau inti cerita sebelumnya "
+                        "secara singkat), jangan bertanya ulang siapa orang itu atau hal yang sudah dijelaskan."
+                    )
             except Exception as exc:
                 logger.warning(
                     "Personal memory retrieval skipped safely (%s): %s",
                     type(exc).__name__,
                     exc,
                 )
+
+        if re.search(r"\bpanggil\s+(?:aku|saya|gue)\b", cleaned_message, re.IGNORECASE):
+            turn_guidance += (
+                "\n- PEMBARUAN NAMA PANGGILAN PENGGUNA: Pengguna sedang menetapkan cara KAMU (CASSANDRA) "
+                "memanggil PENGGUNA. Konfirmasi bahwa kamu akan memanggil pengguna dengan nama barunya "
+                "(jangan tertukar menyebut nama pengguna sebagai namamu)."
+            )
 
         # Build bounded OpenAI-style messages reusing PromptManager, ACI strategy & fixed safety
         tools_active = bool(
@@ -1380,7 +1471,7 @@ class InferenceEngine:
             extra_safety_note=extra_note,
             memory_context=memory_context_block,
             max_memory_tokens=self._max_memory_context_tokens,
-            conversation_guidance=strategy.instruction_block,
+            conversation_guidance=turn_guidance,
         )
 
         # Enforce critical low-memory guard before calling llama-server

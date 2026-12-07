@@ -101,6 +101,7 @@ class ChatPanel(QWidget):
         self._welcome_message = welcome_message
 
         self._is_loading: bool = False
+        self._startup_ready: bool = True
         self._model_loaded: bool = False
         self._error_message: Optional[str] = None
         self._memory_notice_text: str = ""
@@ -121,6 +122,29 @@ class ChatPanel(QWidget):
     def is_loading(self) -> bool:
         """Return whether the panel is currently displaying a loading/busy state."""
         return self._is_loading
+
+    @property
+    def startup_ready(self) -> bool:
+        """Return True once startup preloading has completed and chat input is unlocked."""
+        return self._startup_ready
+
+    def set_startup_ready(
+        self, ready: bool, status_text: Optional[str] = None
+    ) -> None:
+        """Gate chat composer/send controls until startup initialization is complete."""
+        self._startup_ready = bool(ready)
+        allow_input = self._startup_ready and (not self._is_loading)
+        self._input_field.setEnabled(allow_input)
+        self._send_button.setEnabled(allow_input)
+        if not self._startup_ready:
+            self.set_status(
+                status_text or "Menyiapkan CASSANDRA...",
+                level="loading",
+            )
+        elif not self._is_loading and not self._error_message:
+            level = "ok" if self._model_loaded else "info"
+            self.set_status(status_text or self._idle_status_text, level=level)
+            self._input_field.setFocus()
 
     @property
     def error_message(self) -> Optional[str]:
@@ -584,15 +608,17 @@ class ChatPanel(QWidget):
         """Toggle the non-blocking loading indicator and gate input controls."""
         self._is_loading = bool(is_loading)
         self._loading_bar.setVisible(self._is_loading)
-        self._input_field.setEnabled(not self._is_loading)
-        self._send_button.setEnabled(not self._is_loading)
+        allow_input = self._startup_ready and (not self._is_loading)
+        self._input_field.setEnabled(allow_input)
+        self._send_button.setEnabled(allow_input)
 
         if self._is_loading:
             self.set_status(message, level="loading")
         else:
             level = "ok" if self._model_loaded else "info"
             self.set_status(self._idle_status_text, level=level)
-            self._input_field.setFocus()
+            if self._startup_ready:
+                self._input_field.setFocus()
         logger.debug("ChatPanel loading state changed: %s", self._is_loading)
 
     def set_error(self, message: Optional[str]) -> None:
@@ -863,7 +889,7 @@ class ChatPanel(QWidget):
 
     def submit_text(self, text: str) -> bool:
         """Programmatically submit a user message through the standard UI flow."""
-        if self._is_loading:
+        if not self._startup_ready or self._is_loading:
             return False
         cleaned = (text or "").strip()
         if not cleaned:
@@ -879,7 +905,7 @@ class ChatPanel(QWidget):
 
     def submit_current_input(self) -> bool:
         """Read text from the composer, clear it, and emit message_submitted."""
-        if self._is_loading:
+        if not self._startup_ready or self._is_loading:
             return False
         raw_text = self._input_field.toPlainText()
         cleaned = raw_text.strip()

@@ -20,7 +20,13 @@
     "quantization": "Q4_K_M",
     "model_path": "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf",
     "enable_thinking": false,
-    "lazy_load": true
+    "lazy_load": false
+  },
+  "startup": {
+    "preload_on_launch": true,
+    "warmup_max_tokens": 8,
+    "dynamic_greeting_enabled": true,
+    "stale_thread_retire_days": 21
   },
   "llama_cpp": {
     "binary_path": "tools/llama.cpp/llama-server.exe",
@@ -85,7 +91,7 @@
     "auto_memory_enabled": true,
     "min_confidence": 0.65,
     "top_k_retrieval": 4,
-    "max_context_tokens": 220,
+    "max_context_tokens": 320,
     "temp_memory_expiry_days": 7,
     "max_extraction_queue": 4,
     "min_free_ram_for_extraction_mb": 64,
