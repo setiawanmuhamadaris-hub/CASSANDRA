@@ -89,6 +89,7 @@
   },
   "memory": {
     "auto_memory_enabled": true,
+    "rust_backend_mode": "auto",
     "min_confidence": 0.65,
     "top_k_retrieval": 4,
     "max_context_tokens": 320,

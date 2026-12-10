@@ -22,6 +22,7 @@ from typing import Any, Optional, Protocol, Sequence
 from continual_learning.memory.memory_manager import MemoryItem, MemoryManager
 from continual_learning.memory.memory_policy import MemoryCategory, MemoryStatus
 from continual_learning.memory.memory_ranker import MemoryRanker, RankedMemory
+from core.rust_memory_backend import RustMemoryScoringBackend, get_memory_scoring_backend
 
 logger = logging.getLogger(__name__)
 
@@ -196,26 +197,21 @@ def detect_relevant_categories(user_message: str) -> list[str]:
     return matched
 
 
-def _lexical_overlap_score(query_tokens: Sequence[str], item: MemoryItem) -> float:
+def _lexical_overlap_score(
+    query_tokens: Sequence[str],
+    item: MemoryItem,
+    *,
+    scoring_backend: Optional[RustMemoryScoringBackend] = None,
+) -> float:
     if not query_tokens:
         return 0.0
-    haystack = f"{item.category} {item.memory_key} {item.memory_value}".lower()
-    item_tokens = set(_TOKEN_RE.findall(haystack))
-    if not item_tokens:
-        return 0.0
-
-    hits = 0.0
-    for qt in query_tokens:
-        if qt in item_tokens:
-            hits += 1.0
-        elif len(qt) >= 4 and any(it.startswith(qt) or qt.startswith(it) for it in item_tokens if len(it) >= 4):
-            hits += 0.65
-
-    if hits <= 0.0:
-        return 0.0
-    # Reward matching a meaningful fraction of query tokens
-    coverage = hits / max(1.0, min(len(query_tokens), 4.0))
-    return min(1.0, round(coverage, 4))
+    backend = scoring_backend if scoring_backend is not None else get_memory_scoring_backend()
+    return backend.lexical_overlap_score_fields(
+        query_tokens,
+        item.category,
+        item.memory_key,
+        item.memory_value,
+    )
 
 
 class SQLiteFTS5RetrievalBackend:
@@ -226,14 +222,24 @@ class SQLiteFTS5RetrievalBackend:
         manager: MemoryManager,
         *,
         force_fallback: bool = False,
+        scoring_backend: Optional[RustMemoryScoringBackend] = None,
     ) -> None:
         self._manager = manager
         self._force_fallback = bool(force_fallback)
+        self._scoring_backend = scoring_backend
         self._last_used_fts5 = False
 
     @property
     def last_used_fts5(self) -> bool:
         return self._last_used_fts5
+
+    @property
+    def scoring_backend(self) -> RustMemoryScoringBackend:
+        return (
+            self._scoring_backend
+            if self._scoring_backend is not None
+            else get_memory_scoring_backend()
+        )
 
     def _fts_search(
         self,
@@ -273,7 +279,11 @@ class SQLiteFTS5RetrievalBackend:
                     # SQLite bm25 returns negative values (more negative = better match)
                     raw_bm25 = abs(float(row["rank_score"] or 0.0))
                     fts_rel = min(1.0, 0.45 + min(0.55, raw_bm25 / (raw_bm25 + 4.0)))
-                    lex_rel = _lexical_overlap_score(tokens, item)
+                    lex_rel = _lexical_overlap_score(
+                        tokens,
+                        item,
+                        scoring_backend=self.scoring_backend,
+                    )
                     results[item.memory_id] = (item, max(fts_rel, lex_rel))
         except sqlite3.Error as exc:
             logger.warning("FTS5 query failed (%s); falling back to structured SQL.", exc)
@@ -304,22 +314,27 @@ class SQLiteFTS5RetrievalBackend:
             include_expired_sweep=False,
             limit=max(50, limit * 3),
         )
-        cat_set = set(categories)
-
-        for item in active_items:
-            lex_score = _lexical_overlap_score(tokens, item)
-            cat_score = 0.52 if item.category in cat_set else 0.0
-
-            if item.memory_id in candidates:
-                existing_item, existing_score = candidates[item.memory_id]
-                boosted = min(1.0, max(existing_score, lex_score) + (0.15 if cat_score > 0 else 0.0))
-                candidates[item.memory_id] = (existing_item, round(boosted, 4))
-            else:
-                combined = max(lex_score, cat_score)
-                if lex_score > 0 and cat_score > 0:
-                    combined = min(1.0, lex_score + 0.20)
-                if combined > 0.0:
-                    candidates[item.memory_id] = (item, round(combined, 4))
+        if active_items:
+            item_categories = [it.category for it in active_items]
+            item_keys = [it.memory_key for it in active_items]
+            item_values = [it.memory_value for it in active_items]
+            existing_scores = [
+                candidates[it.memory_id][1] if it.memory_id in candidates else -1.0
+                for it in active_items
+            ]
+            batch_scores = self.scoring_backend.score_candidates_batch(
+                tokens,
+                list(categories),
+                item_categories,
+                item_keys,
+                item_values,
+                existing_scores,
+            )
+            for item, score in zip(active_items, batch_scores):
+                if item.memory_id in candidates:
+                    candidates[item.memory_id] = (candidates[item.memory_id][0], score)
+                elif score > 0.0:
+                    candidates[item.memory_id] = (item, score)
 
         return list(candidates.values())
 
