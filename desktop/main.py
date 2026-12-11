@@ -264,11 +264,16 @@ class _PythonWorkerThread:
                     _, target_version, fallback_version = task
                     self._worker.run_switch_model(target_version, fallback_version)
                 elif kind == "extract_memory":
-                    _, user_message, assistant_response, request_id = task
+                    if len(task) >= 5:
+                        _, user_message, assistant_response, request_id, recent_user_messages = task
+                    else:
+                        _, user_message, assistant_response, request_id = task
+                        recent_user_messages = ()
                     self._worker.run_memory_extraction(
                         user_message=user_message,
                         assistant_response=assistant_response,
                         request_id=request_id,
+                        recent_user_messages=recent_user_messages,
                     )
             except Exception:
                 logger.exception("Unhandled error in background worker loop.")
@@ -464,16 +469,23 @@ class InferenceWorker(QObject):
         user_message: str,
         assistant_response: str,
         request_id: str,
+        recent_user_messages: Sequence[str] = (),
     ) -> None:
         """Process low-priority local memory extraction safely after chat inference.
 
-        Never raises errors into the chat UI and gracefully defers when system RAM
-        is below the configured extraction headroom.
+        Never raises errors into the chat UI and gracefully defers passive
+        extraction when system RAM is below headroom (explicit story saves
+        bypass the RAM defer check since they are lightweight SQLite writes).
         """
         try:
             if self._cancel_event.is_set() or self._memory_extractor is None:
                 return
-            if self._min_free_ram_for_extraction_mb > 0.0:
+            from continual_learning.memory.memory_extractor import (
+                detect_explicit_story_save_intent,
+            )
+
+            is_explicit_save = detect_explicit_story_save_intent(user_message)
+            if self._min_free_ram_for_extraction_mb > 0.0 and not is_explicit_save:
                 snap = measure_memory_snapshot(allow_import=False)
                 if (
                     snap.ram_available_mb is not None
@@ -504,6 +516,7 @@ class InferenceWorker(QObject):
                 user_message=user_message,
                 assistant_response=assistant_response,
                 source_request_id=request_id or None,
+                recent_user_messages=recent_user_messages,
             )
             if not self._cancel_event.is_set():
                 self.memory_extracted.emit(batch)
@@ -632,6 +645,7 @@ class ChatSessionController(QObject):
         user_message: str,
         assistant_response: str,
         request_id: str,
+        recent_user_messages: Sequence[str] = (),
     ) -> bool:
         """Queue a bounded low-priority memory extraction job on the same sequential worker."""
         if self._shutting_down or self._memory_extractor is None:
@@ -655,7 +669,13 @@ class ChatSessionController(QObject):
                 return False
             self._pending_extractions += 1
         self._task_queue.put(
-            ("extract_memory", user_message, assistant_response, request_id)
+            (
+                "extract_memory",
+                user_message,
+                assistant_response,
+                request_id,
+                tuple(recent_user_messages),
+            )
         )
         return True
 
@@ -667,6 +687,11 @@ class ChatSessionController(QObject):
             return
         self._busy = True
         self._last_submitted_user_message = user_message
+        self._last_submitted_user_history = [
+            str(m.get("content", ""))
+            for m in (history or [])
+            if isinstance(m, dict) and m.get("role") == "user"
+        ][-4:]
         self._cancel_event.clear()
         history_copy = [dict(item) for item in history]
         self._task_queue.put(("generate", user_message, history_copy))
@@ -749,6 +774,7 @@ class ChatSessionController(QObject):
                     user_message=self._last_submitted_user_message,
                     assistant_response=result.response_text,
                     request_id=result.request_id,
+                    recent_user_messages=getattr(self, "_last_submitted_user_history", ()),
                 )
 
             self._busy = False

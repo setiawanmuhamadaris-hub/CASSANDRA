@@ -1448,6 +1448,67 @@ class InferenceEngine:
                 "(jangan tertukar menyebut nama pengguna sebagai namamu)."
             )
 
+        # M5.3.2: Synchronous verifiable commit for explicit story save / forget requests
+        # so CASSANDRA ONLY confirms persistence AFTER the SQLite transaction commits.
+        if self._memory_retriever is not None:
+            try:
+                from continual_learning.memory.memory_extractor import (
+                    MemoryExtractor,
+                    detect_explicit_story_forget_intent,
+                    detect_explicit_story_save_intent,
+                )
+
+                is_explicit_save = detect_explicit_story_save_intent(cleaned_message)
+                forget_target = detect_explicit_story_forget_intent(cleaned_message)
+                if is_explicit_save or forget_target is not None:
+                    recent_user_msgs = [
+                        str(m.get("content", ""))
+                        for m in (history or [])
+                        if isinstance(m, dict) and m.get("role") == "user"
+                    ][-4:]
+                    sync_extractor = MemoryExtractor(self._memory_retriever.manager)
+                    sync_batch = sync_extractor.process_turn(
+                        user_message=cleaned_message,
+                        source_request_id=request_id,
+                        recent_user_messages=recent_user_msgs,
+                    )
+                    if is_explicit_save:
+                        if sync_batch.explicit_save_committed:
+                            turn_guidance += (
+                                "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (COMMITTED): "
+                                f"Cerita pengguna SUDAH benar-benar tersimpan ke SQLite lokal "
+                                f"(topik: {sync_batch.explicit_save_topic or 'personal_story'}). "
+                                "Kamu boleh mengonfirmasi dengan hangat dan jujur bahwa cerita ini sudah tersimpan "
+                                "dan siap dilanjutkan di sesi berikutnya."
+                            )
+                        elif sync_batch.write_state == "policy_rejected":
+                            turn_guidance += (
+                                "\n- STATUS PENYIMPANAN MEMORI DITOLAK KEBIJAKAN PRIVASI (POLICY_REJECTED): "
+                                f"Alasan: {sync_batch.explicit_save_reason or 'mengandung data terlarang'}. "
+                                "JANGAN mengklaim cerita sudah disimpan. Jelaskan alasannya dengan sopan dan "
+                                "tawarkan alternatif aman (misalnya menyimpan inti cerita tanpa data sensitif/kredensial)."
+                            )
+                        else:
+                            turn_guidance += (
+                                "\n- STATUS PENYIMPANAN MEMORI BELUM BERHASIL: "
+                                f"Status: {sync_batch.write_state} ({sync_batch.explicit_save_reason or 'konteks belum cukup'}). "
+                                "JANGAN mengklaim cerita sudah tersimpan. Sampaikan dengan jujur dan minta pengguna "
+                                "menuliskan inti cerita yang ingin disimpan."
+                            )
+                    elif forget_target is not None:
+                        if sync_batch.write_state == "committed":
+                            turn_guidance += (
+                                "\n- STATUS PENGHAPUSAN MEMORI TERVERIFIKASI: Cerita terkait sudah dihapus dari "
+                                "memori lokal SQLite sesuai permintaan pengguna. Konfirmasi dengan singkat dan sopan."
+                            )
+                        else:
+                            turn_guidance += (
+                                "\n- STATUS PENGHAPUSAN MEMORI: Tidak ditemukan cerita tersimpan yang cocok untuk "
+                                "dihapus. Sampaikan dengan jujur."
+                            )
+            except Exception as exc:
+                logger.warning("Explicit memory persistence pre-commit failed safely: %s", exc)
+
         # Build bounded OpenAI-style messages reusing PromptManager, ACI strategy & fixed safety
         tools_active = bool(
             self._tool_calling_enabled

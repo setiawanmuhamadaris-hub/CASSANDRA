@@ -31,7 +31,21 @@ from continual_learning.memory.memory_policy import (
 
 logger = logging.getLogger(__name__)
 
-CURRENT_MEMORY_SCHEMA_VERSION = 2
+CURRENT_MEMORY_SCHEMA_VERSION = 3
+
+VALID_WRITE_EVENT_STATES: frozenset[str] = frozenset(
+    {
+        "received",
+        "extracting",
+        "policy_checked",
+        "saving",
+        "committed",
+        "extraction_failed",
+        "policy_rejected",
+        "persistence_failed",
+        "cancelled",
+    }
+)
 
 _WS_RE = re.compile(r"\s+")
 
@@ -564,6 +578,67 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
         )
         logger.info(
             "Applied non-destructive M5.2 Longitudinal Personal Memory SQLite migration v2."
+        )
+
+    if mem_ver < 3:
+        existing_ep_cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(memory_episodes)").fetchall()
+        }
+        v3_episode_columns: tuple[tuple[str, str], ...] = (
+            ("extraction_provenance", "TEXT NOT NULL DEFAULT 'automatic'"),
+            ("requested_continuation", "TEXT"),
+            ("linked_thread_id", "TEXT"),
+            ("persistence_status", "TEXT NOT NULL DEFAULT 'committed'"),
+            ("idempotency_key", "TEXT"),
+            ("resolution_state", "TEXT NOT NULL DEFAULT 'active'"),
+        )
+        for col_name, col_ddl in v3_episode_columns:
+            if col_name not in existing_ep_cols:
+                conn.execute(f"ALTER TABLE memory_episodes ADD COLUMN {col_name} {col_ddl}")
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_episodes_idem ON memory_episodes (idempotency_key)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_episodes_thread ON memory_episodes (linked_thread_id)"
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_write_events (
+                event_id TEXT PRIMARY KEY,
+                source_request_id TEXT,
+                intent_type TEXT NOT NULL DEFAULT 'automatic_extraction',
+                target_type TEXT NOT NULL DEFAULT 'episode',
+                target_id TEXT,
+                topic TEXT,
+                state TEXT NOT NULL
+                    CHECK(state IN (
+                        'received', 'extracting', 'policy_checked', 'saving',
+                        'committed', 'extraction_failed', 'policy_rejected',
+                        'persistence_failed', 'cancelled'
+                    )),
+                state_history_json TEXT NOT NULL DEFAULT '[]',
+                reason_code TEXT,
+                reason_detail TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_write_events_updated ON memory_write_events (updated_at DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_write_events_state ON memory_write_events (state)"
+        )
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (3, utc_now_iso()),
+        )
+        logger.info(
+            "Applied non-destructive M5.3.2 Episodic Reliability & Write-State Audit SQLite migration v3."
         )
 
     return fts5_ready
@@ -1577,6 +1652,135 @@ class MemoryManager:
                 (max(1, int(limit)),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def record_write_event(
+        self,
+        *,
+        state: str,
+        intent_type: str = "automatic_extraction",
+        target_type: str = "episode",
+        event_id: Optional[str] = None,
+        source_request_id: Optional[str] = None,
+        target_id: Optional[str] = None,
+        topic: Optional[str] = None,
+        state_history: Optional[Sequence[str]] = None,
+        reason_code: Optional[str] = None,
+        reason_detail: Optional[str] = None,
+    ) -> str:
+        """Persist or transition a verifiable memory write-state audit event (metadata only)."""
+        norm_state = (state or "").strip().lower()
+        if norm_state not in VALID_WRITE_EVENT_STATES:
+            raise ValueError(f"Unsupported write event state: {state!r}")
+
+        eid = event_id or str(uuid.uuid4())
+        now_iso = utc_now_iso()
+        clean_detail = _WS_RE.sub(" ", (reason_detail or "").strip())[:220] or None
+        clean_topic = _WS_RE.sub(" ", (topic or "").strip())[:60] or None
+
+        with self._transaction() as conn:
+            existing = conn.execute(
+                "SELECT state_history_json FROM memory_write_events WHERE event_id = ?",
+                (eid,),
+            ).fetchone()
+            if existing is not None:
+                try:
+                    hist = list(json.loads(str(existing["state_history_json"] or "[]")))
+                except Exception:
+                    hist = []
+                if state_history:
+                    for st in state_history:
+                        if not hist or hist[-1] != st:
+                            hist.append(st)
+                if not hist or hist[-1] != norm_state:
+                    hist.append(norm_state)
+                conn.execute(
+                    """
+                    UPDATE memory_write_events
+                    SET target_id = COALESCE(?, target_id),
+                        topic = COALESCE(?, topic),
+                        state = ?,
+                        state_history_json = ?,
+                        reason_code = COALESCE(?, reason_code),
+                        reason_detail = COALESCE(?, reason_detail),
+                        updated_at = ?
+                    WHERE event_id = ?
+                    """,
+                    (
+                        target_id,
+                        clean_topic,
+                        norm_state,
+                        json.dumps(hist, ensure_ascii=False),
+                        reason_code,
+                        clean_detail,
+                        now_iso,
+                        eid,
+                    ),
+                )
+            else:
+                hist = list(state_history) if state_history else [norm_state]
+                if not hist or hist[-1] != norm_state:
+                    hist.append(norm_state)
+                conn.execute(
+                    """
+                    INSERT INTO memory_write_events (
+                        event_id, source_request_id, intent_type, target_type,
+                        target_id, topic, state, state_history_json,
+                        reason_code, reason_detail, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        eid,
+                        source_request_id,
+                        (intent_type or "automatic_extraction")[:48],
+                        (target_type or "episode")[:32],
+                        target_id,
+                        clean_topic,
+                        norm_state,
+                        json.dumps(hist, ensure_ascii=False),
+                        reason_code,
+                        clean_detail,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+        return eid
+
+    def list_write_events(
+        self,
+        *,
+        limit: int = 40,
+        state: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """List recent memory write-state audit events for monitoring & diagnostics."""
+        with self._transaction() as conn:
+            if state:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM memory_write_events
+                    WHERE state = ?
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (state.strip().lower(), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM memory_write_events
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["state_history"] = list(json.loads(str(d.get("state_history_json") or "[]")))
+                except Exception:
+                    d["state_history"] = [d.get("state", "")]
+                out.append(d)
+            return out
 
     def save_conversation_summary(
         self,

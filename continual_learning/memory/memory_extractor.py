@@ -56,6 +56,14 @@ class ExtractionBatchResult:
     episodes_saved: int = 0
     threads_updated: int = 0
     sensitive_saved: int = 0
+    write_state: str = "committed"
+    write_event_id: Optional[str] = None
+    explicit_save_requested: bool = False
+    explicit_save_committed: bool = False
+    explicit_save_topic: Optional[str] = None
+    explicit_save_episode_id: Optional[str] = None
+    explicit_save_thread_id: Optional[str] = None
+    explicit_save_reason: Optional[str] = None
 
     @property
     def total_persisted(self) -> int:
@@ -579,7 +587,87 @@ _ISSUE_RESOLVED_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EXPLICIT_STORY_SAVE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:tolong\s+|bisa\s+)?(?:ingat(?:kan|in)?|simpan(?:kan)?|catat(?:kan)?)\s+"
+        r"(?:cerita(?:\s+penting)?|hal|kisah|masalah|pembahasan|curhat(?:an)?|pengalaman|ini|tadi|ya)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:aku|saya|gue)\s+(?:ingin|mau|pengen)\s+kamu\s+(?:mengingat|ingat|menyimpan|simpan)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:kita\s+)?lanjut(?:kan|in)?\s+(?:(?:pembahasan|cerita|obrolan|topik)(?:\s+ini)?|ini)\s+"
+        r"(?:nanti|besok|lain\s+kali|di\s+sesi\s+(?:berikutnya|selanjutnya|lain))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:agar|supaya|biar)\s+(?:bisa\s+)?(?:kita\s+)?lanjut(?:kan|in)?\s+(?:nanti|besok|di\s+sesi\s+(?:berikutnya|selanjutnya))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku)|jangan\s+sampai\s+lupa|jangan\s+lupa\s+(?:cerita|hal|pembahasan|ini|tadi))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:ingat\s+ya\b|please\s+(?:remember|save)\s+(?:this\s+)?(?:story|topic|conversation)|save\s+this\s+for\s+(?:later|next\s+session))\b",
+        re.IGNORECASE,
+    ),
+)
+
+_EXPLICIT_STORY_FORGET_RE = re.compile(
+    r"\b(?:tolong\s+|bisa\s+)?(?:lupakan|hapus(?:kan)?|jangan\s+ingat(?:\s+lagi)?)\s+"
+    r"(?:cerita|episode|topik|pembahasan|memori)\s*(?:kemarin\s+|tadi\s+)?(?:soal|tentang|mengenai)?\s*([^.!?\n]{2,80})?",
+    re.IGNORECASE,
+)
+
+_META_SAVE_STRIP_RE = re.compile(
+    r"(?:\b(?:tolong|bisa|ya|dong|deh)\b|\b(?:ingat(?:kan|in)?|simpan(?:kan)?|catat(?:kan)?)\s+(?:cerita(?:\s+penting)?|hal|ini|tadi|ya)\b"
+    r"|\b(?:aku|saya|gue)\s+(?:ingin|mau|pengen)\s+kamu\s+(?:mengingat|ingat|menyimpan|simpan)\s+(?:hal\s+ini|cerita\s+ini|ini)\b"
+    r"|\b(?:agar|supaya|biar)\s+(?:bisa\s+)?(?:kita\s+)?lanjut(?:kan|in)?\s+(?:nanti|besok|di\s+sesi\s+(?:berikutnya|selanjutnya))\b"
+    r"|\b(?:kita\s+)?lanjut(?:kan|in)?\s+(?:pembahasan|cerita|obrolan|topik|ini)\s+(?:nanti|besok|lain\s+kali|di\s+sesi\s+(?:berikutnya|selanjutnya|lain))\b"
+    r"|\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku)|jangan\s+sampai\s+lupa|jangan\s+lupa\s+(?:cerita|hal|pembahasan|ini|tadi))\b)",
+    re.IGNORECASE,
+)
+
+
+def detect_explicit_story_save_intent(text: str) -> bool:
+    """Return True when the user explicitly asks CASSANDRA to remember/save a story or topic."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    # Pure address-only save requests are handled by the sensitive address vault
+    if any(p.search(cleaned) for p in _SENSITIVE_ADDRESS_EXTRACT_PATTERNS) and not re.search(
+        r"\b(?:cerita|kisah|masalah|pembahasan|pengalaman|lanjut(?:kan|in)?)\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return False
+    return any(pat.search(cleaned) for pat in _EXPLICIT_STORY_SAVE_PATTERNS)
+
+
+def detect_explicit_story_forget_intent(text: str) -> Optional[str]:
+    """Return target topic/hint string if the user asks to forget/delete a saved story."""
+    m = _EXPLICIT_STORY_FORGET_RE.search((text or "").strip())
+    if not m:
+        return None
+    hint = _clean_phrase(m.group(1) or "", max_len=80)
+    return hint if hint else "__latest__"
+
+
 _EPISODE_TOPIC_RULES: tuple[tuple[str, re.Pattern[str], str, bool], ...] = (
+    (
+        "personal_self_doubt",
+        re.compile(
+            r"\b(?:ragu(?:\s+sama|\s+dengan|\s+terhadap)?|meragukan\s+diri|keraguan|kurang\s+percaya\s+diri"
+            r"|tidak\s+(?:percaya\s+diri|yakin\s+(?:sama|dengan)\s+(?:kemampuan|diri))|merasa\s+tidak\s+(?:cukup|mampu|layak)"
+            r"|imposter|self[\s-]?doubt)\b",
+            re.IGNORECASE,
+        ),
+        "high",
+        False,
+    ),
     (
         "relationship_conflict",
         re.compile(
@@ -629,6 +717,15 @@ _EPISODE_TOPIC_RULES: tuple[tuple[str, re.Pattern[str], str, bool], ...] = (
         "personal_decision",
         re.compile(
             r"\b(?:bingung\s+(?:milih|memilih|ambil\s+keputusan)|dilema|keputusan\s+besar|berencana\s+pindah|rencana\s+masa\s+depan)\b",
+            re.IGNORECASE,
+        ),
+        "medium",
+        False,
+    ),
+    (
+        "personal_reflection",
+        re.compile(
+            r"\b(?:pengalaman\s+pribadi|hal\s+yang\s+mengganjal|beban\s+pikiran|cerita\s+penting|masalah\s+pribadi)\b",
             re.IGNORECASE,
         ),
         "medium",
@@ -1265,13 +1362,17 @@ class MemoryExtractor:
         user_message: str,
         source_request_id: Optional[str],
         now_utc: Optional[datetime],
+        recent_user_messages: Sequence[str] = (),
+        explicit_story_save: bool = False,
+        write_meta: Optional[dict[str, Any]] = None,
     ) -> tuple[int, int, int, int]:
-        """Extract & persist M5.2 people, episodes, threads, and explicit sensitive records.
+        """Extract & persist M5.2/M5.3.2 people, episodes, threads, and explicit sensitive records.
 
         Returns ``(people_saved, episodes_saved, threads_updated, sensitive_saved)``.
+        Populates ``write_meta`` (when provided) with verifiable persistence status.
         """
         text = (user_message or "").strip()
-        if len(text) < 6:
+        if len(text) < 4:
             return (0, 0, 0, 0)
 
         store = self._manager.longitudinal
@@ -1279,6 +1380,83 @@ class MemoryExtractor:
         episodes_count = 0
         threads_count = 0
         sensitive_count = 0
+        meta = write_meta if write_meta is not None else {}
+
+        # 0. Explicit Story Forget / Delete Intent ("lupakan cerita soal ...")
+        forget_hint = detect_explicit_story_forget_intent(text)
+        if forget_hint is not None:
+            we_id = self._manager.record_write_event(
+                state="received",
+                intent_type="story_forget",
+                target_type="episode",
+                source_request_id=source_request_id,
+                topic=forget_hint if forget_hint != "__latest__" else "latest_episode",
+            )
+            try:
+                target_ep = None
+                if forget_hint != "__latest__":
+                    hits = store.search_longitudinal(forget_hint, limit=3)
+                    if hits["episodes"]:
+                        target_ep = hits["episodes"][0]
+                if target_ep is None:
+                    active_eps = store.list_episodes(status="active", limit=3)
+                    if active_eps:
+                        target_ep = active_eps[0]
+                if target_ep is not None:
+                    self._manager.record_write_event(
+                        event_id=we_id,
+                        state="saving",
+                        intent_type="story_forget",
+                        target_type="episode",
+                        target_id=target_ep.episode_id,
+                        topic=target_ep.topic,
+                    )
+                    store.delete_episode(target_ep.episode_id)
+                    if target_ep.linked_thread_id:
+                        try:
+                            store.delete_thread(target_ep.linked_thread_id)
+                        except Exception:
+                            pass
+                    self._manager.record_write_event(
+                        event_id=we_id,
+                        state="committed",
+                        intent_type="story_forget",
+                        target_type="episode",
+                        target_id=target_ep.episode_id,
+                        topic=target_ep.topic,
+                        reason_code="episode_deleted",
+                        reason_detail="Cerita dihapus atas permintaan eksplisit pengguna.",
+                    )
+                    meta["write_state"] = "committed"
+                    meta["write_event_id"] = we_id
+                    meta["explicit_save_topic"] = target_ep.topic
+                    meta["explicit_save_reason"] = "episode_deleted"
+                    return (0, 1, 0, 0)
+                else:
+                    self._manager.record_write_event(
+                        event_id=we_id,
+                        state="cancelled",
+                        intent_type="story_forget",
+                        target_type="episode",
+                        reason_code="not_found",
+                        reason_detail="Tidak ditemukan cerita tersimpan yang cocok untuk dihapus.",
+                    )
+                    meta["write_state"] = "cancelled"
+                    meta["write_event_id"] = we_id
+                    return (0, 0, 0, 0)
+            except Exception as exc:
+                self._manager.record_write_event(
+                    event_id=we_id,
+                    state="persistence_failed",
+                    intent_type="story_forget",
+                    target_type="episode",
+                    reason_code=type(exc).__name__,
+                    reason_detail=str(exc),
+                )
+                meta["write_state"] = "persistence_failed"
+                meta["write_event_id"] = we_id
+                logger.warning("Explicit story forget failed: %s", exc)
+                return (0, 0, 0, 0)
 
         # 1. Explicit-request-only Sensitive Address (NEVER saves casual address mentions!)
         if _EXPLICIT_SAVE_INTENT_RE.search(text):
@@ -1483,68 +1661,190 @@ class MemoryExtractor:
                             break
                 return (people_count, episodes_count, threads_count, sensitive_count)
 
-        # 3C. Meaningful Episodic Story & Ongoing Thread Extraction
-        # Skip pure short questions (do not create stories out of recall questions!)
+        # 3C. Meaningful Episodic Story & Ongoing Thread Extraction (Automatic + High-Priority Explicit Save)
+        # Skip pure short questions UNLESS the user explicitly requested saving the story
         stripped_q = text.endswith("?") and len(text.split()) <= 16
-        if stripped_q:
+        if stripped_q and not explicit_story_save:
             return (people_count, episodes_count, threads_count, sensitive_count)
 
+        # Build the effective story narrative. For explicit save commands ("Simpan cerita ini"),
+        # recover the actual story from recent user turns in the same session when the current
+        # turn is primarily a meta-instruction.
+        story_source_text = text
+        continuation_note: Optional[str] = None
+        if explicit_story_save:
+            meta_stripped = _WS_RE.sub(" ", _META_SAVE_STRIP_RE.sub(" ", text)).strip(_PUNCT_STRIP)
+            if len(meta_stripped.split()) < 6 and recent_user_messages:
+                prior_chunks: list[str] = []
+                for prev_msg in reversed(list(recent_user_messages)[-4:]):
+                    prev_clean = (prev_msg or "").strip()
+                    if not prev_clean or prev_clean == text:
+                        continue
+                    if detect_explicit_story_save_intent(prev_clean):
+                        continue
+                    if len(prev_clean.split()) >= 4:
+                        prior_chunks.append(prev_clean)
+                    if len(prior_chunks) >= 2:
+                        break
+                if prior_chunks:
+                    prior_chunks.reverse()
+                    story_source_text = " ".join(prior_chunks)
+                    if len(meta_stripped.split()) >= 3:
+                        story_source_text = f"{story_source_text} ({meta_stripped})"
+            continuation_note = "Pengguna meminta menyimpan cerita ini untuk dilanjutkan pada sesi berikutnya."
+            # Also resolve people mentioned in recovered prior story context
+            if not linked_people and story_source_text != text:
+                resolved_prev = store.resolve_person_references(story_source_text)
+                if resolved_prev.matched_people and not resolved_prev.ambiguous:
+                    linked_people = list(resolved_prev.matched_people)
+                    linked_pids = [p.person_id for p in linked_people]
+                    linked_names = [p.canonical_name for p in linked_people]
+
         detected_topic: Optional[str] = None
-        importance = "medium"
+        importance = "high" if explicit_story_save else "medium"
         sensitive_for_greeting = False
 
         for topic_name, pat, imp, is_sens in _EPISODE_TOPIC_RULES:
-            if pat.search(text):
+            if pat.search(story_source_text):
                 detected_topic = topic_name
-                importance = imp
+                importance = "high" if explicit_story_save else imp
                 sensitive_for_greeting = is_sens
                 break
 
         # If a known person is discussed with substantial narrative (>= 8 words) even without keyword
-        if detected_topic is None and linked_people and len(text.split()) >= 8:
-            # Skip pure identity-introduction sentences without an event/story
+        if detected_topic is None and linked_people and len(story_source_text.split()) >= 8:
             has_story_verb = bool(
                 re.search(
                     r"\b(?:kemarin|tadi|barusan|minggu\s+lalu|chat|nelpon|ketemu|bilang|ngajak|minta|cerita|bikin|buat|kepikiran|kangen|kesel|kecewa|senang|bantu)\b",
-                    text,
+                    story_source_text,
                     re.IGNORECASE,
                 )
             )
-            if has_story_verb:
+            if has_story_verb or explicit_story_save:
                 detected_topic = "personal_story"
                 if any(p.relationship_to_user == "ex_partner" for p in linked_people):
                     sensitive_for_greeting = True
 
+        # High-priority fallback: NEVER silently drop an explicit user save request!
+        if detected_topic is None and explicit_story_save:
+            detected_topic = "personal_story"
+
         if detected_topic is not None:
+            intent_type = "explicit_story_save" if explicit_story_save else "automatic_extraction"
+            we_id = self._manager.record_write_event(
+                state="received",
+                intent_type=intent_type,
+                target_type="episode",
+                source_request_id=source_request_id,
+                topic=detected_topic,
+            )
+            self._manager.record_write_event(
+                event_id=we_id,
+                state="extracting",
+                intent_type=intent_type,
+                target_type="episode",
+                topic=detected_topic,
+            )
+
+            # Policy check on recovered story text (hard safety gates always apply!)
+            policy_violation = self._policy.contains_sensitive_or_prohibited_content(story_source_text)
+            if policy_violation is not None:
+                self._manager.record_write_event(
+                    event_id=we_id,
+                    state="policy_rejected",
+                    intent_type=intent_type,
+                    target_type="episode",
+                    topic=detected_topic,
+                    reason_code=policy_violation[0],
+                    reason_detail=policy_violation[1],
+                )
+                meta["write_state"] = "policy_rejected"
+                meta["write_event_id"] = we_id
+                meta["explicit_save_topic"] = detected_topic
+                meta["explicit_save_reason"] = policy_violation[1]
+                return (people_count, episodes_count, threads_count, sensitive_count)
+
+            self._manager.record_write_event(
+                event_id=we_id,
+                state="policy_checked",
+                intent_type=intent_type,
+                target_type="episode",
+                topic=detected_topic,
+            )
+
             feelings_found = list(
-                dict.fromkeys(m.group(1).lower() for m in _EXPLICIT_FEELING_WORDS_RE.finditer(text))
+                dict.fromkeys(
+                    m.group(1).lower() for m in _EXPLICIT_FEELING_WORDS_RE.finditer(story_source_text)
+                )
             )
             feelings_str = ", ".join(feelings_found[:3]) if feelings_found else None
 
             pref_mode = "unspecified"
-            if _LISTENING_MODE_CUE_RE.search(text):
+            if _LISTENING_MODE_CUE_RE.search(story_source_text) or _LISTENING_MODE_CUE_RE.search(text):
                 pref_mode = "listening_only"
-            elif _ADVICE_MODE_CUE_RE.search(text):
+            elif _ADVICE_MODE_CUE_RE.search(story_source_text) or _ADVICE_MODE_CUE_RE.search(text):
                 pref_mode = "seeking_advice"
 
-            concise_summary = _clean_phrase(text, max_len=280)
+            concise_summary = _clean_phrase(story_source_text, max_len=320)
+            if len(concise_summary) < 6:
+                self._manager.record_write_event(
+                    event_id=we_id,
+                    state="extraction_failed",
+                    intent_type=intent_type,
+                    target_type="episode",
+                    topic=detected_topic,
+                    reason_code="insufficient_story_context",
+                    reason_detail="Belum ada isi cerita yang cukup jelas untuk disimpan.",
+                )
+                meta["write_state"] = "extraction_failed"
+                meta["write_event_id"] = we_id
+                meta["explicit_save_topic"] = detected_topic
+                meta["explicit_save_reason"] = "Belum ada isi cerita yang cukup jelas untuk disimpan."
+                return (people_count, episodes_count, threads_count, sensitive_count)
+
             unresolved_hint = (
                 concise_summary
-                if detected_topic in ("relationship_conflict", "academic_challenge", "work_challenge", "personal_decision")
+                if (
+                    explicit_story_save
+                    or detected_topic
+                    in (
+                        "personal_self_doubt",
+                        "relationship_conflict",
+                        "academic_challenge",
+                        "work_challenge",
+                        "personal_decision",
+                        "personal_reflection",
+                    )
+                )
                 else None
             )
 
+            self._manager.record_write_event(
+                event_id=we_id,
+                state="saving",
+                intent_type=intent_type,
+                target_type="episode",
+                topic=detected_topic,
+            )
+
             try:
-                _ep, ep_action = store.record_episode(
+                ep, ep_action = store.record_episode(
                     topic=detected_topic,
                     summary=concise_summary,
                     people_ids=linked_pids,
                     user_stated_feelings=feelings_str,
-                    user_intent=pref_mode if pref_mode != "unspecified" else None,
+                    user_intent=(
+                        "wants_future_continuation"
+                        if explicit_story_save and pref_mode == "unspecified"
+                        else (pref_mode if pref_mode != "unspecified" else None)
+                    ),
                     unresolved_context=unresolved_hint,
                     importance=importance,
                     source_request_id=source_request_id,
-                    confidence=0.86,
+                    confidence=1.0 if explicit_story_save else 0.86,
+                    extraction_provenance="explicit_user_save" if explicit_story_save else "automatic",
+                    requested_continuation=continuation_note,
+                    resolution_state="unresolved" if (explicit_story_save or unresolved_hint) else "active",
                     now_utc=now_utc,
                 )
                 if ep_action == "saved":
@@ -1554,30 +1854,69 @@ class MemoryExtractor:
                     thread_title = f"Cerita bersama {', '.join(linked_names[:2])}"
                 else:
                     topic_titles = {
+                        "personal_self_doubt": "Keraguan terhadap diri sendiri",
                         "relationship_conflict": "Situasi hubungan",
                         "academic_challenge": "Tantangan kuliah / tugas",
                         "work_challenge": "Tantangan pekerjaan",
                         "achievement": "Pencapaian terbaru",
                         "family_event": "Cerita keluarga",
                         "personal_decision": "Keputusan pribadi",
-                        "personal_story": "Cerita pribadi",
+                        "personal_reflection": "Refleksi pribadi",
+                        "personal_story": "Cerita pribadi penting",
                     }
                     thread_title = topic_titles.get(detected_topic, "Topik percakapan")
 
-                store.upsert_thread(
+                th, _th_action = store.upsert_thread(
                     topic=detected_topic,
                     title=thread_title,
                     last_known_context=concise_summary,
                     people_ids=linked_pids,
-                    already_explained=[concise_summary[:160]],
+                    already_explained=[concise_summary[:180]],
                     user_preference_mode=pref_mode,
                     sensitive_for_greeting=sensitive_for_greeting,
                     source_request_id=source_request_id,
                     now_utc=now_utc,
                 )
                 threads_count += 1
+                store.link_episode_to_thread(ep.episode_id, th.thread_id)
+
+                self._manager.record_write_event(
+                    event_id=we_id,
+                    state="committed",
+                    intent_type=intent_type,
+                    target_type="episode",
+                    target_id=ep.episode_id,
+                    topic=detected_topic,
+                    reason_code="committed_duplicate" if ep_action == "duplicate" else "committed",
+                    reason_detail=f"Tersimpan ke SQLite (thread: {thread_title}).",
+                )
+                meta["write_state"] = "committed"
+                meta["write_event_id"] = we_id
+                meta["explicit_save_committed"] = True
+                meta["explicit_save_topic"] = detected_topic
+                meta["explicit_save_episode_id"] = ep.episode_id
+                meta["explicit_save_thread_id"] = th.thread_id
+                meta["explicit_save_reason"] = f"Tersimpan ke SQLite (topik: {thread_title})."
             except Exception as exc:
-                logger.debug("Episode/thread persistence skipped safely: %s", exc)
+                self._manager.record_write_event(
+                    event_id=we_id,
+                    state="persistence_failed",
+                    intent_type=intent_type,
+                    target_type="episode",
+                    topic=detected_topic,
+                    reason_code=type(exc).__name__,
+                    reason_detail=str(exc),
+                )
+                meta["write_state"] = "persistence_failed"
+                meta["write_event_id"] = we_id
+                meta["explicit_save_committed"] = False
+                meta["explicit_save_topic"] = detected_topic
+                meta["explicit_save_reason"] = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Episode/thread persistence FAILED (%s): %s",
+                    type(exc).__name__,
+                    exc,
+                )
 
         return (people_count, episodes_count, threads_count, sensitive_count)
 
@@ -1588,16 +1927,21 @@ class MemoryExtractor:
         assistant_response: Optional[str] = None,
         source_request_id: Optional[str] = None,
         now_utc: Optional[datetime] = None,
+        recent_user_messages: Sequence[str] = (),
     ) -> ExtractionBatchResult:
         """Process a completed user turn safely, enforcing pause state and MemoryPolicy.
 
+        Explicit user story-save instructions take high priority over passive
+        auto-memory pause while still strictly enforcing MemoryPolicy safety gates.
         Never raises exceptions that could break normal chat inference.
         """
         _ = assistant_response  # Only extract from explicit user statements, never assistant hallucinations
         start_ts = time.perf_counter()
+        explicit_story_save = detect_explicit_story_save_intent(user_message)
+        write_meta: dict[str, Any] = {}
 
         try:
-            if not self._manager.is_auto_memory_enabled():
+            if not self._manager.is_auto_memory_enabled() and not explicit_story_save:
                 elapsed = (time.perf_counter() - start_ts) * 1000.0
                 self._manager.log_extraction_event(
                     source_request_id=source_request_id,
@@ -1609,6 +1953,7 @@ class MemoryExtractor:
                     source_request_id=source_request_id,
                     status="skipped_paused",
                     latency_ms=round(elapsed, 2),
+                    write_state="cancelled",
                 )
 
             # Fast pre-gate on prohibited utterance content (credentials/clinical/trauma)
@@ -1616,6 +1961,17 @@ class MemoryExtractor:
                 user_message
             )
             if pre_violation is not None:
+                we_id = None
+                if explicit_story_save:
+                    we_id = self._manager.record_write_event(
+                        state="policy_rejected",
+                        intent_type="explicit_story_save",
+                        target_type="episode",
+                        source_request_id=source_request_id,
+                        state_history=["received", "extracting", "policy_rejected"],
+                        reason_code=pre_violation[0],
+                        reason_detail=pre_violation[1],
+                    )
                 elapsed = (time.perf_counter() - start_ts) * 1000.0
                 self._manager.log_extraction_event(
                     source_request_id=source_request_id,
@@ -1631,37 +1987,60 @@ class MemoryExtractor:
                     candidates_found=1,
                     rejected_policy_count=1,
                     latency_ms=round(elapsed, 2),
+                    write_state="policy_rejected",
+                    write_event_id=we_id,
+                    explicit_save_requested=explicit_story_save,
+                    explicit_save_committed=False,
+                    explicit_save_reason=pre_violation[1],
                 )
 
-            # 4. Longitudinal M5.2 Extraction (People, Episodes, Threads, Explicit Sensitive Address)
+            # 4. Longitudinal M5.2/M5.3.2 Extraction (People, Episodes, Threads, Explicit Sensitive Address)
             people_saved, episodes_saved, threads_updated, sensitive_saved = (
                 self._extract_and_persist_longitudinal(
                     user_message=user_message,
                     source_request_id=source_request_id,
                     now_utc=now_utc,
+                    recent_user_messages=recent_user_messages,
+                    explicit_story_save=explicit_story_save,
+                    write_meta=write_meta,
                 )
             )
 
-            candidates = self.extract_candidates(
-                user_message,
-                source_request_id=source_request_id,
-                now_utc=now_utc,
+            candidates = (
+                self.extract_candidates(
+                    user_message,
+                    source_request_id=source_request_id,
+                    now_utc=now_utc,
+                )
+                if self._manager.is_auto_memory_enabled()
+                else []
             )
 
             if not candidates and (people_saved + episodes_saved + threads_updated + sensitive_saved) == 0:
                 elapsed = (time.perf_counter() - start_ts) * 1000.0
+                final_state = str(write_meta.get("write_state") or "cancelled")
                 self._manager.log_extraction_event(
                     source_request_id=source_request_id,
                     extraction_method="rule_structured",
                     status="no_candidates",
                     candidates_found=0,
+                    rejected_policy_count=1 if final_state == "policy_rejected" else 0,
                     latency_ms=elapsed,
                 )
                 return ExtractionBatchResult(
                     source_request_id=source_request_id,
                     status="no_candidates",
                     candidates_found=0,
+                    rejected_policy_count=1 if final_state == "policy_rejected" else 0,
                     latency_ms=round(elapsed, 2),
+                    write_state=final_state,
+                    write_event_id=write_meta.get("write_event_id"),
+                    explicit_save_requested=explicit_story_save,
+                    explicit_save_committed=bool(write_meta.get("explicit_save_committed", False)),
+                    explicit_save_topic=write_meta.get("explicit_save_topic"),
+                    explicit_save_episode_id=write_meta.get("explicit_save_episode_id"),
+                    explicit_save_thread_id=write_meta.get("explicit_save_thread_id"),
+                    explicit_save_reason=write_meta.get("explicit_save_reason"),
                 )
 
             saved: list[MemorySaveOutcome] = []
@@ -1669,7 +2048,11 @@ class MemoryExtractor:
             duplicates = 0
             rejected_policy = 0
             rejected_low_conf = 0
-            method_used = candidates[0].extraction_method if candidates else "rule_longitudinal"
+            method_used = (
+                "explicit_user_save"
+                if explicit_story_save
+                else (candidates[0].extraction_method if candidates else "rule_longitudinal")
+            )
 
             for cand in candidates:
                 outcome = self._manager.save_candidate(cand, now_utc=now_utc)
@@ -1712,6 +2095,14 @@ class MemoryExtractor:
                 episodes_saved=episodes_saved,
                 threads_updated=threads_updated,
                 sensitive_saved=sensitive_saved,
+                write_state=str(write_meta.get("write_state") or "committed"),
+                write_event_id=write_meta.get("write_event_id"),
+                explicit_save_requested=explicit_story_save,
+                explicit_save_committed=bool(write_meta.get("explicit_save_committed", False)),
+                explicit_save_topic=write_meta.get("explicit_save_topic"),
+                explicit_save_episode_id=write_meta.get("explicit_save_episode_id"),
+                explicit_save_thread_id=write_meta.get("explicit_save_thread_id"),
+                explicit_save_reason=write_meta.get("explicit_save_reason"),
             )
         except Exception as exc:
             elapsed = (time.perf_counter() - start_ts) * 1000.0
@@ -1731,4 +2122,8 @@ class MemoryExtractor:
                 status="error",
                 latency_ms=round(elapsed, 2),
                 error_type=type(exc).__name__,
+                write_state="persistence_failed",
+                explicit_save_requested=explicit_story_save,
+                explicit_save_committed=False,
+                explicit_save_reason=f"{type(exc).__name__}: {exc}",
             )

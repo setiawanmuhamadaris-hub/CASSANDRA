@@ -633,9 +633,24 @@ class MemoryManagementDialog(QDialog):
         hint.setObjectName("mutedHint")
         layout.addWidget(hint)
 
-        self._episodes_table = QTableWidget(0, 6, page)
+        ep_filter_row = QHBoxLayout()
+        self._episodes_search = QLineEdit(page)
+        self._episodes_search.setPlaceholderText("Cari topik, ringkasan cerita, atau orang terkait...")
+        self._episodes_search.textChanged.connect(lambda _t: self.refresh_memories())
+        ep_filter_row.addWidget(self._episodes_search, 1)
+
+        self._episodes_status_filter = QComboBox(page)
+        self._episodes_status_filter.addItem("Semua Status", "non_deleted")
+        self._episodes_status_filter.addItem("Aktif / Belum Selesai", "active")
+        self._episodes_status_filter.addItem("Selesai", "resolved")
+        self._episodes_status_filter.addItem("Diarsipkan", "archived")
+        self._episodes_status_filter.currentIndexChanged.connect(lambda _i: self.refresh_memories())
+        ep_filter_row.addWidget(self._episodes_status_filter)
+        layout.addLayout(ep_filter_row)
+
+        self._episodes_table = QTableWidget(0, 7, page)
         self._episodes_table.setHorizontalHeaderLabels(
-            ["Tanggal", "Topik", "Ringkasan Cerita", "Orang Terkait", "Status", "Kepentingan"]
+            ["Tanggal", "Topik", "Ringkasan Cerita", "Orang Terkait", "Thread Terkait", "Status", "Persistensi"]
         )
         self._episodes_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._episodes_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -648,16 +663,36 @@ class MemoryManagementDialog(QDialog):
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self._episodes_table.itemSelectionChanged.connect(self._on_episode_selected)
-        layout.addWidget(self._episodes_table, 1)
+        layout.addWidget(self._episodes_table, 2)
 
         self._episodes_inspector = QPlainTextEdit(page)
         self._episodes_inspector.setReadOnly(True)
-        self._episodes_inspector.setMaximumHeight(78)
+        self._episodes_inspector.setMaximumHeight(74)
         self._episodes_inspector.setPlaceholderText(
-            "Pilih cerita untuk melihat detail perasaan saat kejadian dan konteks yang belum selesai."
+            "Pilih cerita untuk melihat detail perasaan saat kejadian, asal penyimpanan, dan konteks yang belum selesai."
         )
         layout.addWidget(self._episodes_inspector)
+
+        audit_lbl = QLabel("Verifikasi Persistensi Terakhir (Committed / Rejected / Failed):", page)
+        audit_lbl.setObjectName("mutedHint")
+        layout.addWidget(audit_lbl)
+
+        self._write_events_table = QTableWidget(0, 5, page)
+        self._write_events_table.setHorizontalHeaderLabels(
+            ["Waktu", "Intent", "Topik", "Status Write", "Keterangan"]
+        )
+        self._write_events_table.setMaximumHeight(110)
+        self._write_events_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._write_events_table.verticalHeader().setVisible(False)
+        whdr = self._write_events_table.horizontalHeader()
+        whdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        whdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        whdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        whdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        whdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._write_events_table)
 
         btn_row = QHBoxLayout()
         self._edit_ep_btn = QPushButton("Edit Ringkasan", page)
@@ -952,20 +987,49 @@ class MemoryManagementDialog(QDialog):
             self._people_table.setItem(row_idx, 5, QTableWidgetItem(person.last_mentioned_at[:19]))
         self._people_inspector.clear()
 
-        # Tab 3: Important Stories (Episodes)
-        self._displayed_episodes = store.list_episodes(status="non_deleted", limit=200)
+        # Tab 4: Ongoing Threads (load first so Tab 3 can display linked thread titles)
+        self._displayed_threads = store.list_threads(status="all", limit=100)
+        thread_title_map = {th.thread_id: th.title for th in self._displayed_threads}
+
+        # Tab 3: Important Stories (Episodes) with search, status filter, linked thread & persistence status
+        ep_status = str(self._episodes_status_filter.currentData() or "non_deleted")
+        ep_query = self._episodes_search.text().strip() or None
+        self._displayed_episodes = store.list_episodes(
+            status=ep_status,
+            search_query=ep_query,
+            limit=200,
+        )
         self._episodes_table.setRowCount(len(self._displayed_episodes))
         for row_idx, ep in enumerate(self._displayed_episodes):
+            linked_th_lbl = thread_title_map.get(ep.linked_thread_id or "", "-")
+            status_disp = (
+                f"{ep.status} ({ep.resolution_state})"
+                if ep.resolution_state and ep.resolution_state != ep.status
+                else ep.status
+            )
             self._episodes_table.setItem(row_idx, 0, QTableWidgetItem(ep.occurred_date))
             self._episodes_table.setItem(row_idx, 1, QTableWidgetItem(ep.topic))
             self._episodes_table.setItem(row_idx, 2, QTableWidgetItem(ep.summary))
             self._episodes_table.setItem(row_idx, 3, QTableWidgetItem(", ".join(ep.people_names) or "-"))
-            self._episodes_table.setItem(row_idx, 4, QTableWidgetItem(ep.status))
-            self._episodes_table.setItem(row_idx, 5, QTableWidgetItem(ep.importance))
+            self._episodes_table.setItem(row_idx, 4, QTableWidgetItem(linked_th_lbl))
+            self._episodes_table.setItem(row_idx, 5, QTableWidgetItem(status_disp))
+            self._episodes_table.setItem(row_idx, 6, QTableWidgetItem(ep.persistence_status))
         self._episodes_inspector.clear()
 
-        # Tab 4: Ongoing Threads
-        self._displayed_threads = store.list_threads(status="all", limit=100)
+        # Recent Write-State Audit Events (verifiable persistence status)
+        write_events = self._manager.list_write_events(limit=15)
+        self._write_events_table.setRowCount(len(write_events))
+        for row_idx, ev in enumerate(write_events):
+            self._write_events_table.setItem(row_idx, 0, QTableWidgetItem(str(ev.get("updated_at", ""))[:19]))
+            self._write_events_table.setItem(row_idx, 1, QTableWidgetItem(str(ev.get("intent_type", ""))))
+            self._write_events_table.setItem(row_idx, 2, QTableWidgetItem(str(ev.get("topic") or "-")))
+            self._write_events_table.setItem(row_idx, 3, QTableWidgetItem(str(ev.get("state", ""))))
+            self._write_events_table.setItem(
+                row_idx,
+                4,
+                QTableWidgetItem(str(ev.get("reason_detail") or ev.get("reason_code") or "-")),
+            )
+
         self._threads_table.setRowCount(len(self._displayed_threads))
         for row_idx, th in enumerate(self._displayed_threads):
             safe_lbl = "Tidak (Sensitif)" if th.sensitive_for_greeting else "Ya"

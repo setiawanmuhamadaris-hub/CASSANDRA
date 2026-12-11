@@ -274,6 +274,37 @@ _FTS_STOPWORDS: frozenset[str] = frozenset(
 )
 
 
+def _expand_indonesian_stems(tokens: Sequence[str]) -> list[str]:
+    """Expand Indonesian tokens with lightweight morphological stems for recall.
+
+    Handles common suffixes (-ku/-mu/-nya/-kan/-in) and circumfix ke-...-an
+    (e.g., 'keraguanku' -> 'keraguan' -> 'ragu', 'ceritain' -> 'cerita').
+    """
+    expanded: list[str] = []
+    seen: set[str] = set()
+
+    def _push(t: str) -> None:
+        if len(t) >= 3 and t not in _FTS_STOPWORDS and t not in seen:
+            seen.add(t)
+            expanded.append(t)
+
+    for tok in tokens:
+        _push(tok)
+        stem = tok
+        for suf in ("nya", "kan", "ku", "mu", "in"):
+            if stem.endswith(suf) and len(stem) - len(suf) >= 4:
+                stem = stem[: -len(suf)]
+                _push(stem)
+                break
+        if stem.startswith("ke") and stem.endswith("an") and len(stem) >= 7:
+            inner = stem[2:-2]
+            _push(inner)
+        if stem.startswith("per") and stem.endswith("an") and len(stem) >= 8:
+            inner = stem[3:-2]
+            _push(inner)
+    return expanded
+
+
 def _tokenize_fts(query: str) -> list[str]:
     seen: set[str] = set()
     tokens: list[str] = []
@@ -281,7 +312,7 @@ def _tokenize_fts(query: str) -> list[str]:
         if len(tok) >= 3 and tok not in _FTS_STOPWORDS and tok not in seen:
             seen.add(tok)
             tokens.append(tok)
-    return tokens
+    return _expand_indonesian_stems(tokens)
 
 
 @dataclass(frozen=True)
@@ -332,6 +363,12 @@ class EpisodeRecord:
     confidence: float
     created_at: str
     updated_at: str
+    extraction_provenance: str = "automatic"
+    requested_continuation: Optional[str] = None
+    linked_thread_id: Optional[str] = None
+    persistence_status: str = "committed"
+    idempotency_key: Optional[str] = None
+    resolution_state: str = "active"
 
 
 @dataclass(frozen=True)
@@ -1421,6 +1458,7 @@ class LongitudinalMemoryStore:
         ).fetchall()
         pids = tuple(str(r["person_id"]) for r in linked_rows)
         pnames = tuple(str(r["canonical_name"]) for r in linked_rows)
+        keys = set(row.keys())
         return EpisodeRecord(
             episode_id=ep_id,
             occurred_date=str(row["occurred_date"]),
@@ -1437,6 +1475,30 @@ class LongitudinalMemoryStore:
             confidence=float(row["confidence"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            extraction_provenance=(
+                str(row["extraction_provenance"])
+                if "extraction_provenance" in keys and row["extraction_provenance"]
+                else "automatic"
+            ),
+            requested_continuation=(
+                row["requested_continuation"] if "requested_continuation" in keys else None
+            ),
+            linked_thread_id=(
+                row["linked_thread_id"] if "linked_thread_id" in keys else None
+            ),
+            persistence_status=(
+                str(row["persistence_status"])
+                if "persistence_status" in keys and row["persistence_status"]
+                else "committed"
+            ),
+            idempotency_key=(
+                row["idempotency_key"] if "idempotency_key" in keys else None
+            ),
+            resolution_state=(
+                str(row["resolution_state"])
+                if "resolution_state" in keys and row["resolution_state"]
+                else str(row["status"])
+            ),
         )
 
     def _index_episode_row(self, conn: sqlite3.Connection, ep: EpisodeRecord) -> None:
@@ -1473,16 +1535,22 @@ class LongitudinalMemoryStore:
         occurred_date: Optional[str] = None,
         source_request_id: Optional[str] = None,
         confidence: float = 0.85,
+        extraction_provenance: str = "automatic",
+        requested_continuation: Optional[str] = None,
+        linked_thread_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        resolution_state: Optional[str] = None,
         now_utc: Optional[datetime] = None,
     ) -> tuple[EpisodeRecord, str]:
         """Store a concise structured episode summary (episode-scoped, non-clinical)."""
+        import hashlib
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
         clean_summary = _clean_text(summary, max_len=360)
         if len(clean_summary) < 6:
             raise MemoryPolicyRejectedError("invalid_episode_summary", "Ringkasan cerita terlalu pendek.")
 
-        for field_text in (clean_summary, user_stated_feelings, unresolved_context):
+        for field_text in (clean_summary, user_stated_feelings, unresolved_context, requested_continuation):
             if field_text:
                 v = self.policy.contains_sensitive_or_prohibited_content(field_text)
                 if v is not None:
@@ -1492,6 +1560,13 @@ class LongitudinalMemoryStore:
         clean_feelings = _clean_text(user_stated_feelings, max_len=140) or None
         clean_intent = _clean_text(user_intent, max_len=100) or None
         clean_unresolved = _clean_text(unresolved_context, max_len=240) or None
+        clean_cont = _clean_text(requested_continuation, max_len=200) or None
+        clean_prov = _clean_text(extraction_provenance or "automatic", max_len=40).lower()
+        clean_res_state = (
+            _clean_text(resolution_state, max_len=24).lower()
+            if resolution_state
+            else ("unresolved" if (clean_unresolved or clean_cont) else "active")
+        )
         imp = importance.strip().lower() if importance else "medium"
         if imp not in ("low", "medium", "high"):
             imp = "medium"
@@ -1501,9 +1576,30 @@ class LongitudinalMemoryStore:
         occ_date = (occurred_date or now_dt.date().isoformat()).strip()[:32]
         conf = round(max(0.0, min(1.0, float(confidence))), 4)
         unique_pids = list(dict.fromkeys(str(pid) for pid in people_ids if pid))
+        idem_key = (
+            idempotency_key.strip()[:64]
+            if idempotency_key and idempotency_key.strip()
+            else hashlib.sha256(
+                f"{clean_topic}|{_norm_key(clean_summary)}".encode("utf-8")
+            ).hexdigest()[:32]
+        )
 
         with self._mm._transaction() as conn:
-            # Check for exact normalized duplicate active episode
+            # 1. Idempotency check (prevents duplicate episodes on retries / sync+async double-run)
+            if idem_key:
+                idem_row = conn.execute(
+                    """
+                    SELECT * FROM memory_episodes
+                    WHERE idempotency_key = ? AND status != 'deleted'
+                    LIMIT 1
+                    """,
+                    (idem_key,),
+                ).fetchone()
+                if idem_row is not None:
+                    ep = self._hydrate_episode(conn, idem_row)
+                    return ep, "duplicate"
+
+            # 2. Check for exact normalized duplicate active episode
             dup_rows = conn.execute(
                 """
                 SELECT * FROM memory_episodes
@@ -1523,9 +1619,11 @@ class LongitudinalMemoryStore:
                 INSERT INTO memory_episodes (
                     episode_id, occurred_date, topic, summary, user_stated_feelings,
                     user_intent, unresolved_context, importance, status,
-                    source_request_id, confidence, created_at, updated_at
+                    source_request_id, confidence, created_at, updated_at,
+                    extraction_provenance, requested_continuation, linked_thread_id,
+                    persistence_status, idempotency_key, resolution_state
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?)
                 """,
                 (
                     ep_id,
@@ -1540,6 +1638,11 @@ class LongitudinalMemoryStore:
                     conf,
                     now_iso,
                     now_iso,
+                    clean_prov,
+                    clean_cont,
+                    linked_thread_id,
+                    idem_key,
+                    clean_res_state,
                 ),
             )
             for pid in unique_pids:
@@ -1554,6 +1657,14 @@ class LongitudinalMemoryStore:
             ep = self._hydrate_episode(conn, row)
             self._index_episode_row(conn, ep)
             return ep, "saved"
+
+    def link_episode_to_thread(self, episode_id: str, thread_id: str) -> None:
+        """Link an episode to its ongoing conversation thread inside SQLite."""
+        with self._mm._transaction() as conn:
+            conn.execute(
+                "UPDATE memory_episodes SET linked_thread_id = ?, updated_at = ? WHERE episode_id = ?",
+                (thread_id, _utc_now_iso(), episode_id),
+            )
 
     def update_episode(
         self,
@@ -2405,7 +2516,69 @@ class LongitudinalMemoryStore:
                 if r is not None:
                     result["threads"].append(self._row_to_thread(r))
 
-        # Fallback substring search if FTS returned nothing
+        # Rust-accelerated batch lexical scoring fallback when FTS5 misses morphological matches
+        if not result["episodes"] or not result["threads"]:
+            try:
+                from core.rust_memory_backend import get_memory_scoring_backend
+
+                scorer = get_memory_scoring_backend()
+                if not result["episodes"]:
+                    active_eps = self.list_episodes(status="non_deleted", limit=max(20, limit * 4))
+                    if active_eps:
+                        ep_scores = scorer.score_candidates_batch(
+                            tokens[:8],
+                            [],
+                            [ep.topic for ep in active_eps],
+                            [f"{ep.topic} {' '.join(ep.people_names)}" for ep in active_eps],
+                            [
+                                f"{ep.summary} {ep.user_stated_feelings or ''} {ep.unresolved_context or ''}"
+                                for ep in active_eps
+                            ],
+                            [-1.0] * len(active_eps),
+                        )
+                        scored_eps = sorted(
+                            (
+                                (score, ep)
+                                for ep, score in zip(active_eps, ep_scores)
+                                if score >= 0.25
+                            ),
+                            key=lambda pair: (pair[0], pair[1].updated_at),
+                            reverse=True,
+                        )
+                        for _sc, ep in scored_eps[:limit]:
+                            if ep not in result["episodes"]:
+                                result["episodes"].append(ep)
+
+                if not result["threads"]:
+                    all_threads = self.list_threads(status="all", limit=max(20, limit * 4))
+                    if all_threads:
+                        th_scores = scorer.score_candidates_batch(
+                            tokens[:8],
+                            [],
+                            [th.topic for th in all_threads],
+                            [th.title for th in all_threads],
+                            [
+                                f"{th.last_known_context} {' '.join(th.already_explained)}"
+                                for th in all_threads
+                            ],
+                            [-1.0] * len(all_threads),
+                        )
+                        scored_ths = sorted(
+                            (
+                                (score, th)
+                                for th, score in zip(all_threads, th_scores)
+                                if score >= 0.25
+                            ),
+                            key=lambda pair: (pair[0], pair[1].last_discussed_at),
+                            reverse=True,
+                        )
+                        for _sc, th in scored_ths[:limit]:
+                            if th not in result["threads"]:
+                                result["threads"].append(th)
+            except Exception as exc:
+                logger.debug("Longitudinal Rust lexical fallback skipped safely: %s", exc)
+
+        # Final substring fallback if both FTS5 and lexical scorer returned nothing
         if not result["people"] and not result["episodes"] and not result["threads"]:
             for tok in tokens[:4]:
                 if len(tok) < 3:

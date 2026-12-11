@@ -119,8 +119,11 @@ _EXPLICIT_ADDRESS_QUERY_RE = re.compile(
 )
 
 _EPISODE_RECALL_CUE_RE = re.compile(
-    r"\b(?:pernah\s+(?:ku|aku|saya)?\s*cerita(?:kan)?|cerita(?:ku|\s+kemarin)"
-    r"|masalah(?:ku|\s+kemarin|\s+yang\s+kemarin)|yang\s+kemarin|gimana\s+kelanjutan|kelanjutan(?:nya)?)\b",
+    r"\b(?:pernah\s+(?:ku|aku|saya)?\s*cerita(?:kan|in)?|cerita(?:ku|\s+yang\s+kemarin|\s+kemarin|\s+tadi|\s+lagi\s+soal)"
+    r"|lanjut(?:kan|in)?\s+(?:cerita|bahas|pembahasan|obrolan|topik)"
+    r"|ingat\s+(?:nggak|gak|ga|tidak)?\s*(?:soal|tentang|cerita)"
+    r"|masalah(?:ku|\s+kemarin|\s+yang\s+kemarin|\s+yang\s+pernah)"
+    r"|topik\s+(?:yang\s+)?kemarin|yang\s+kemarin|gimana\s+kelanjutan|kelanjutan(?:nya)?)\b",
     re.IGNORECASE,
 )
 
@@ -482,7 +485,10 @@ class MemoryRetriever:
                     seen_th_ids.add(th.thread_id)
                     threads.append(th)
 
-        # 3. Longitudinal FTS5 topic/episode search (for stories without explicit person name)
+        ambiguous_flag = bool(resolution.ambiguous)
+        clarification_hint = resolution.clarification_hint
+
+        # 3. Longitudinal FTS5 + Rust lexical topic/episode search (for stories without explicit person name)
         if not resolution.ambiguous:
             fts_hits = store.search_longitudinal(query, limit=3)
             for p in fts_hits["people"]:
@@ -499,16 +505,69 @@ class MemoryRetriever:
                     seen_th_ids.add(th.thread_id)
                     threads.append(th)
 
-            # Fallback for broad story follow-up cues ("masalah yang kemarin", "cerita kemarin")
-            if not episodes and not threads and _EPISODE_RECALL_CUE_RE.search(query):
-                recent_ongoing = store.list_threads(status="ongoing", limit=2)
+            # Fallback / disambiguation for broad story follow-up cues ("Aku mau lanjut cerita kemarin")
+            _GENERIC_RECALL_WORDS = frozenset(
+                {
+                    "lanjut", "lanjutkan", "lanjutin", "cerita", "ceritain", "ceritakan",
+                    "kemarin", "tadi", "bahas", "pembahasan", "masalah", "topik",
+                    "pernah", "ingat", "nggak", "gak", "soal", "tentang", "kelanjutan",
+                    "kelanjutannya", "obrolan", "sesi", "sebelumnya",
+                }
+            )
+            q_content_tokens = [
+                t for t in extract_query_tokens(query) if t not in _GENERIC_RECALL_WORDS
+            ]
+            if _EPISODE_RECALL_CUE_RE.search(query) and not q_content_tokens and not matched_people:
+                recent_ongoing = store.list_threads(status="ongoing", limit=4)
+                if len(recent_ongoing) >= 2:
+                    titles = ", ".join(f'"{th.title}"' for th in recent_ongoing[:3])
+                    ambiguous_flag = True
+                    clarification_hint = (
+                        f"Ada beberapa topik yang masih berjalan ({titles}). "
+                        "Mana yang ingin kamu lanjutkan dulu?"
+                    )
+                    lines.append(f"- CATATAN KLARIFIKASI TOPIK: {clarification_hint}")
+                    episodes.clear()
+                    threads.clear()
+
+            if not ambiguous_flag and not episodes and not threads and _EPISODE_RECALL_CUE_RE.search(query):
+                recent_ongoing = store.list_threads(status="ongoing", limit=4)
                 if len(recent_ongoing) == 1:
-                    threads.append(recent_ongoing[0])
-                    seen_th_ids.add(recent_ongoing[0].thread_id)
-                for ep in store.list_episodes(status="active", limit=2):
-                    if ep.episode_id not in seen_ep_ids:
-                        seen_ep_ids.add(ep.episode_id)
-                        episodes.append(ep)
+                    only_th = recent_ongoing[0]
+                    threads.append(only_th)
+                    seen_th_ids.add(only_th.thread_id)
+                    for ep in store.list_episodes(status="active", limit=4):
+                        if ep.linked_thread_id == only_th.thread_id or ep.topic == only_th.topic:
+                            if ep.episode_id not in seen_ep_ids:
+                                seen_ep_ids.add(ep.episode_id)
+                                episodes.append(ep)
+                    if not episodes:
+                        for ep in store.list_episodes(status="active", limit=2):
+                            if ep.episode_id not in seen_ep_ids:
+                                seen_ep_ids.add(ep.episode_id)
+                                episodes.append(ep)
+                elif len(recent_ongoing) >= 2:
+                    # Multiple ongoing topics exist: ask a brief clarification instead of guessing!
+                    titles = ", ".join(f'"{th.title}"' for th in recent_ongoing[:3])
+                    ambiguous_flag = True
+                    clarification_hint = (
+                        f"Ada beberapa topik yang masih berjalan ({titles}). "
+                        "Mana yang ingin kamu lanjutkan dulu?"
+                    )
+                    lines.append(f"- CATATAN KLARIFIKASI TOPIK: {clarification_hint}")
+                else:
+                    active_eps = store.list_episodes(status="active", limit=2)
+                    if active_eps:
+                        for ep in active_eps:
+                            if ep.episode_id not in seen_ep_ids:
+                                seen_ep_ids.add(ep.episode_id)
+                                episodes.append(ep)
+                    else:
+                        lines.append(
+                            "- CATATAN MEMORI: Tidak ditemukan cerita/episode tersimpan yang cocok di database. "
+                            "Jangan mengarang cerita sebelumnya; sampaikan dengan jujur bahwa konteks cerita "
+                            "tersebut belum tersimpan dan tanyakan bagian mana yang ingin diceritakan."
+                        )
 
         # Format episodic lines
         for ep in episodes[:3]:
@@ -553,9 +612,9 @@ class MemoryRetriever:
             tuple(matched_people[:4]),
             tuple(episodes[:3]),
             tuple(threads[:2]),
-            bool(resolution.ambiguous),
+            ambiguous_flag,
             tuple(resolution.ambiguous_candidates[:4]),
-            resolution.clarification_hint,
+            clarification_hint,
             sensitive_used,
         )
 
