@@ -1,4 +1,4 @@
-# CASSANDRA M5.2 — Longitudinal Personal Memory Behavioral Evaluation
++# CASSANDRA M5.2 — Longitudinal Personal Memory Behavioral Evaluation
 
 **Branch:** `feature/qwen35-runtime`  
 **Model:** `Qwen3.5-2B Q4_K_M` (`llama.cpp` CUDA, 26/26 layers on NVIDIA RTX 3050 6 GB)  

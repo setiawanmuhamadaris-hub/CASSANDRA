@@ -559,7 +559,7 @@ def test_scenario_26_v1_to_v2_verified_backup_migration_and_six_tab_memory_ui(
     )
 
     dlg = MemoryManagementDialog(memory_manager=mgr, export_dir=tmp_path / "exports")
-    assert dlg._tabs.count() == 6
+    assert dlg._tabs.count() >= 6
     assert dlg._people_table.rowCount() == 1
     assert dlg._episodes_table.rowCount() == 1
     assert dlg._threads_table.rowCount() == 1

@@ -315,8 +315,8 @@ class LlamaCppBackend:
         self,
         server_manager: LlamaServerManager,
         *,
-        active_model_id: str = "qwen35-2b-q4-k-m",
-        base_model: str = "Qwen/Qwen3.5-2B",
+        active_model_id: str = "qwen35-4b-q4-k-m",
+        base_model: str = "Qwen/Qwen3.5-4B",
         quantization: str = "Q4_K_M",
         model_path: Optional[str | Path] = None,
         model_sha256: Optional[str] = None,
@@ -370,8 +370,8 @@ class LlamaCppBackend:
         manager = LlamaServerManager(config=server_cfg, project_root=project_root)
         return cls(
             server_manager=manager,
-            active_model_id=str(lc_cfg.get("model_alias", "qwen35-2b-q4-k-m")),
-            base_model=str(lc_cfg.get("base_model", "Qwen/Qwen3.5-2B")),
+            active_model_id=str(lc_cfg.get("model_alias", "qwen35-4b-q4-k-m")),
+            base_model=str(lc_cfg.get("base_model", "Qwen/Qwen3.5-4B")),
             quantization=str(lc_cfg.get("quantization", "Q4_K_M")),
             model_path=server_cfg.model_path,
             model_sha256=server_cfg.expected_sha256,
@@ -611,6 +611,8 @@ class LlamaCppBackend:
             payload["repeat_penalty"] = float(request.repetition_penalty)
         if request.presence_penalty and float(request.presence_penalty) > 0.0:
             payload["presence_penalty"] = float(request.presence_penalty)
+        if request.seed is not None:
+            payload["seed"] = int(request.seed)
 
         if request.tools:
             payload["tools"] = request.tools

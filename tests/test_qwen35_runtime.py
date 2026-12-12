@@ -1123,16 +1123,22 @@ def test_app_config_has_only_qwen35_as_sole_primary_model_and_no_fallback() -> N
     reg_cfg = cfg["model_registry"]
     registered = reg_cfg["registered_models"]
 
-    assert reg_cfg["default_active_model_id"] == "qwen35-2b-q4-k-m"
+    assert reg_cfg["default_active_model_id"] == "qwen35-4b-q4-k-m"
     assert reg_cfg["fallback_model_id"] is None
     assert len(registered) == 1
-    assert registered[0]["model_id"] == "qwen35-2b-q4-k-m"
-    assert registered[0]["runtime_backend"] == "llama.cpp"
-    assert registered[0]["status"] == "stable"
+    by_id = {m["model_id"]: m for m in registered}
+    assert "qwen35-4b-q4-k-m" in by_id
+    assert "qwen35-2b-q4-k-m" not in by_id
+    assert by_id["qwen35-4b-q4-k-m"]["runtime_backend"] == "llama.cpp"
+    assert by_id["qwen35-4b-q4-k-m"]["status"] == "stable"
+    assert by_id["qwen35-4b-q4-k-m"]["context_length"] == 4096
+    assert all(m["runtime_backend"] == "llama.cpp" for m in registered)
 
     cfg_text = json.dumps(cfg).lower()
     for legacy_token in (
         "qwen3-0.6b",
+        "qwen35-2b",
+        "qwen3.5-2b",
         "m1-bootstrap-lora",
         "m2a-naive-lora",
         "m2b-replay-lora",
@@ -1141,14 +1147,17 @@ def test_app_config_has_only_qwen35_as_sole_primary_model_and_no_fallback() -> N
         assert legacy_token not in cfg_text
 
     panel = ChatPanel()
-    assert "Qwen3.5-2B" in panel._footer_meta.text()
+    assert "Qwen3.5-4B" in panel._footer_meta.text()
     assert "0.6B" not in panel._footer_meta.text()
+    assert "Qwen3.5-2B" not in panel._footer_meta.text()
     panel.set_model_loaded(True)
-    assert "Qwen3.5-2B" in panel._footer_meta.text()
+    assert "Qwen3.5-4B" in panel._footer_meta.text()
     assert "0.6B" not in panel._footer_meta.text()
+    assert "Qwen3.5-2B" not in panel._footer_meta.text()
     panel.set_model_loaded(False)
-    assert "Qwen3.5-2B" in panel._footer_meta.text()
+    assert "Qwen3.5-4B" in panel._footer_meta.text()
     assert "0.6B" not in panel._footer_meta.text()
+    assert "Qwen3.5-2B" not in panel._footer_meta.text()
     panel.close()
 
 
@@ -1197,20 +1206,24 @@ def test_registry_prune_unlisted_removes_legacy_models_and_preserves_personal_da
         "m1-bootstrap-lora",
         "m2a-naive-lora",
         "m2b-replay-lora",
+        "qwen35-2b-q4-k-m",
     ):
         registry.register_model(
             model_id=legacy_id,
             display_name=legacy_id,
-            base_model="Qwen/Qwen3-0.6B",
-            runtime_backend="transformers",
+            base_model="Qwen/Qwen3.5-2B" if "35-2b" in legacy_id else "Qwen/Qwen3-0.6B",
+            runtime_backend="llama.cpp" if "35-2b" in legacy_id else "transformers",
             set_active=(legacy_id == "base-qwen3-0.6b"),
         )
 
     cfg = load_app_config()
     models = registry.sync_from_config(cfg, prune_unlisted=True)
-    assert [m.model_id for m in models] == ["qwen35-2b-q4-k-m"]
+    model_ids = [m.model_id for m in models]
+    assert model_ids == ["qwen35-4b-q4-k-m"]
+    assert all("0.6b" not in mid and "lora" not in mid and "2b" not in mid for mid in model_ids)
     active = registry.get_active_model()
-    assert active is not None and active.model_id == "qwen35-2b-q4-k-m"
+    assert active is not None and active.model_id == "qwen35-4b-q4-k-m"
+    assert active.status == "stable" and active.active_status is True
     assert registry.get_fallback_model(cfg) is None
 
     # All personal memories, explicit feedback, and historical logs MUST remain intact
@@ -1244,15 +1257,15 @@ def test_single_model_llama_cpp_switch_failure_does_not_fallback_to_transformers
         fallback_version=None,
     )
     target = ModelVersion(
-        model_id="qwen35-2b-q4-k-m",
-        display_name="Qwen3.5-2B Q4_K_M",
-        base_model="Qwen/Qwen3.5-2B",
+        model_id="qwen35-4b-q4-k-m",
+        display_name="Qwen3.5-4B Q4_K_M",
+        base_model="Qwen/Qwen3.5-4B",
         base_model_revision=None,
         adapter_path=None,
         adapter_sha256=None,
         training_stage="base",
         parent_model_id=None,
-        registration_timestamp="2026-12-06T00:00:00Z",
+        registration_timestamp="2026-12-12T00:00:00Z",
         evaluation_report_path=None,
         active_status=True,
         notes="",
@@ -1266,4 +1279,4 @@ def test_single_model_llama_cpp_switch_failure_does_not_fallback_to_transformers
     assert sw.fell_back is False
     assert sw.loaded_now is False
     assert engine.active_backend_name == "llama.cpp"
-    assert sw.active_model_id == "qwen35-2b-q4-k-m"
+    assert sw.active_model_id == "qwen35-4b-q4-k-m"

@@ -1,8 +1,9 @@
 """Lazy, single-instance CUDA model loader for CASSANDRA.
 
-Loads Qwen/Qwen3-0.6B in FP16 on CUDA by default, enforces drive-D Hugging Face
-caching via HF_HOME, prevents duplicate simultaneous loads, measures real RAM
-and VRAM before/after loading, and supports clean model unloading.
+Retained for pluggable backend compatibility and memory measurement utilities.
+Defaults to Qwen/Qwen3.5-4B, enforces drive-D Hugging Face caching via HF_HOME,
+prevents duplicate simultaneous loads, measures real RAM and VRAM before/after
+loading, and supports clean model unloading.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL_ID = "Qwen/Qwen3-0.6B"
+DEFAULT_MODEL_ID = "Qwen/Qwen3.5-4B"
 DEFAULT_HF_CACHE_DIR = r"D:\Experiment Area\cache\huggingface"
 DEFAULT_DTYPE = "float16"
 
@@ -190,7 +191,7 @@ def _is_cuda_oom_exception(exc: BaseException, torch_module: Any = None) -> bool
 
 
 class ModelLoader:
-    """Thread-safe lazy singleton loader for local Qwen3-0.6B + optional LoRA adapter."""
+    """Thread-safe lazy singleton loader for local Qwen3.5 + optional LoRA adapter."""
 
     def __init__(
         self,

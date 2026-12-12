@@ -4,7 +4,7 @@
 
 > *"Your Personal AI Wellness Companion."*
 
-CASSANDRA is a local-first Windows desktop companion for daily journaling, self-reflection, and emotional well-being, powered locally by **Qwen3.5-2B (`Q4_K_M` GGUF via `llama.cpp` CUDA)** with automatic personal memory, adaptive greetings, explicit feedback collection, and metadata-only model monitoring.
+CASSANDRA is a local-first Windows desktop companion for daily journaling, self-reflection, and emotional well-being, powered locally by **Qwen3.5-4B (`Q4_K_M` GGUF via `llama.cpp` CUDA)** with automatic personal memory, adaptive greetings, explicit feedback collection, and metadata-only model monitoring.
 
 > **Non-Clinical Boundary:** CASSANDRA is a personal wellness and self-reflection companion. It does not diagnose, treat, or replace licensed mental health professionals.
 
@@ -45,21 +45,23 @@ CASSANDRA/
 ├── docs/
 │   ├── M4_MODEL_MONITORING.md         # Monitoring schema, dashboard guide, export & privacy boundaries
 │   ├── QWEN35_INTEGRATION_REPORT.md   # Initial Qwen3.5-2B architecture & runtime integration report
-│   └── QWEN35_MIGRATION_AND_CLEANUP_REPORT.md # Full migration to Qwen3.5-2B & legacy cleanup report
+│   ├── QWEN35_MIGRATION_AND_CLEANUP_REPORT.md # Historical migration to Qwen3.5-2B & legacy cleanup report
+│   ├── M5_4_LOCAL_MODEL_EVALUATION_REPORT.md  # M5.4 blinded human & hardware comparison (2B vs 4B)
+│   └── M5_4_1_QWEN35_4B_PRODUCTION_MIGRATION.md # Production promotion of Qwen3.5-4B & 2B asset removal
 ├── data/                              # Local private user data (gitignored; never auto-uploaded)
 │   ├── journal/
 │   ├── feedback/                      # Local reviewed JSONL exports under data/feedback/exports/
 │   └── evaluations/                   # Preserved synthetic baseline dataset & historical experiment reports
 ├── kaggle/                            # Preserved Kaggle benchmark/training notebooks (archive & Qwen3.5 prep)
 ├── models/
-│   └── gguf/qwen35-2b/                # Local verified Qwen3.5-2B-Q4_K_M.gguf (gitignored)
+│   └── gguf/qwen35-4b/                # Local verified Qwen3.5-4B-Q4_K_M.gguf (gitignored)
 ├── tools/
 │   └── llama.cpp/                     # Local EV-signed llama-server.exe + CUDA 12 DLLs (gitignored)
 ├── scripts/
 │   └── verify_qwen35_live.py          # Live RTX 3050 + PySide6 10-turn & tool-calling verification harness
 ├── tests/                             # Automated pytest suite
 ├── configs/
-│   └── app_config.json                # Active Qwen3.5-2B llama.cpp config, memory, monitoring & paths
+│   └── app_config.json                # Active Qwen3.5-4B llama.cpp config, memory, monitoring & paths
 ├── requirements.txt
 └── README.md
 ```
@@ -68,9 +70,9 @@ CASSANDRA/
 
 ## Current Runtime & Milestones
 
-### Primary Model — Qwen3.5-2B Q4_K_M (`llama.cpp` CUDA)
-- **Sole Primary Model:** `qwen35-2b-q4-k-m` (`Qwen/Qwen3.5-2B`, `Q4_K_M` GGUF, `1,251.38 MiB`, `4096` context window, non-thinking mode by default) served exclusively over loopback `127.0.0.1:12345` by EV-signed `llama-server.exe` (`CUDA 12`, full `26/26` GPU layer offload on NVIDIA RTX 3050 6 GB Laptop GPU).
-- Legacy `Qwen3-0.6B` weights/caches and incompatible M1/M2-A/M2-B adapters have been removed from runtime and registry while preserving all personal data (`data/cassandra.db`) and research/experiment archives (`kaggle/`, `data/evaluations/`, `docs/`). See [docs/QWEN35_MIGRATION_AND_CLEANUP_REPORT.md](docs/QWEN35_MIGRATION_AND_CLEANUP_REPORT.md).
+### Primary Model — Qwen3.5-4B Q4_K_M (`llama.cpp` CUDA)
+- **Sole Primary Model:** `qwen35-4b-q4-k-m` (`Qwen/Qwen3.5-4B`, `Q4_K_M` GGUF, `2,891.63 MiB`, `4096` default context window, non-thinking mode by default) served exclusively over loopback `127.0.0.1:12345` by EV-signed `llama-server.exe` (`CUDA 12`, full `33/33` GPU layer offload on NVIDIA RTX 3050 6 GB Laptop GPU).
+- Legacy `Qwen3-0.6B` and superseded `Qwen3.5-2B` weights have been removed from runtime and registry while preserving all personal data (`data/cassandra.db`) and historical research/experiment archives (`kaggle/`, `data/evaluations/`, `docs/`). See [docs/M5_4_1_QWEN35_4B_PRODUCTION_MIGRATION.md](docs/M5_4_1_QWEN35_4B_PRODUCTION_MIGRATION.md).
 
 ### Core Capabilities
 - **Floating Desktop App (M1 + M4.1):** Frameless, draggable, always-on-top PySide6 dark-mode floating window with compact bubble / expanded panel modes, system tray integration, and a native Python `threading.Thread` + FIFO `queue.Queue` worker for crash-free multi-turn inference.

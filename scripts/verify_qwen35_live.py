@@ -1,10 +1,10 @@
-"""Repeatable local hardware & PySide6 GUI verification harness for Qwen3.5-2B (llama.cpp).
+"""Repeatable local hardware & PySide6 GUI verification harness for Qwen3.5-4B (llama.cpp).
 
 Runs against an isolated temporary SQLite database (NEVER modifies ``data/cassandra.db``).
 Tests:
 1. GGUF header metadata (``general.architecture == 'qwen35'``), file size, and SHA-256.
 2. ``llama-server.exe --version`` and actual launch args.
-3. ModelMonitoringDialog selection UI & availability display for sole model ``qwen35-2b-q4-k-m``.
+3. ModelMonitoringDialog selection UI & availability display for sole model ``qwen35-4b-q4-k-m``.
 4. Real ``llama-server`` startup on RTX 3050 6 GB (measuring RAM/VRAM before & after,
    actual GPU offloaded layers, load duration).
 5. Live 10-turn Indonesian PySide6 GUI session (``ChatPanel`` +
@@ -179,13 +179,13 @@ def main() -> int:
         greeting = greeting_engine.generate_greeting(session_id="live-qwen35-check")
 
         qwen35_mv = registry.get_active_model()
-        assert qwen35_mv is not None and qwen35_mv.model_id == "qwen35-2b-q4-k-m"
+        assert qwen35_mv is not None and qwen35_mv.model_id == "qwen35-4b-q4-k-m"
         assert registry.get_fallback_model(config) is None
         avail_ok, avail_note = resolve_adapter_availability(
             qwen35_mv, project_root=PROJECT_ROOT
         )
 
-        # Build runtime components (Qwen3.5-2B via llama.cpp as sole primary model)
+        # Build runtime components (Qwen3.5-4B via llama.cpp as sole primary model)
         loader = ModelLoader.from_config(config)
         llama_backend = LlamaCppBackend.from_app_config(config, project_root=PROJECT_ROOT)
 
@@ -238,7 +238,7 @@ def main() -> int:
         )
         engine.configure_active_version(qwen35_mv)
 
-        # 1. Verify UI ModelMonitoringDialog & ChatPanel show ONLY Qwen3.5-2B
+        # 1. Verify UI ModelMonitoringDialog & ChatPanel show ONLY Qwen3.5-4B
         panel = ChatPanel()
         controller = ChatSessionController(
             chat_panel=panel,
@@ -260,7 +260,7 @@ def main() -> int:
             for i in range(dlg._model_selector.count())
         ]
         report["ui_selection_check"] = {
-            "sole_model_qwen35_in_ui": selector_ids == ["qwen35-2b-q4-k-m"],
+            "sole_model_qwen35_in_ui": selector_ids == ["qwen35-4b-q4-k-m"],
             "selector_model_ids": selector_ids,
             "chat_panel_footer_text": panel._footer_meta.text(),
             "zero_legacy_06b_in_footer": "0.6b" not in panel._footer_meta.text().lower(),
@@ -270,7 +270,7 @@ def main() -> int:
         }
         dlg.close()
 
-        # 2. Preload Qwen3.5-2B Q4_K_M on RTX 3050 via llama-server
+        # 2. Preload Qwen3.5-4B Q4_K_M on RTX 3050 via llama-server
         planned_args = llama_backend.server_manager.build_launch_args()
         report["llama_server_launch"]["planned_launch_args"] = planned_args
 
@@ -316,7 +316,7 @@ def main() -> int:
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return 2
 
-        # 3. Live 10-turn Indonesian GUI conversation on Qwen3.5-2B Q4_K_M
+        # 3. Live 10-turn Indonesian GUI conversation on Qwen3.5-4B Q4_K_M
         completed: list[InferenceResult] = []
         failed: list[str] = []
         controller.turn_completed.connect(completed.append)

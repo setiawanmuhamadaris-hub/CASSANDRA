@@ -544,18 +544,19 @@ _RELATIONSHIP_TRANSITION_PATTERNS: tuple[tuple[re.Pattern[str], str, str, str], 
 )
 
 _PERSON_ROLE_BEFORE_NAME_PATTERNS: tuple[tuple[re.Pattern[str], str, Optional[str]], ...] = (
-    (re.compile(r"\b(?i:mantan(?:\s+pacar)?(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "ex_partner", None),
-    (re.compile(r"\b(?i:(?:pacar|pasangan)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "partner", None),
+    (re.compile(r"\b(?i:(?:nama\s+)?mantan(?:\s+pacar)?(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama|\s+adalah|\s+itu)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "ex_partner", None),
+    (re.compile(r"\b(?i:(?:nama\s+)?(?:pacar|pasangan)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama|\s+adalah|\s+itu)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "partner", None),
     (re.compile(r"\b(?i:(?:punya\s+pacar|pacar)\s+namanya)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "partner", None),
-    (re.compile(r"\b(?i:(?:ibu|mama|bunda)(?:ku|\s+(?:saya|aku))(?:\s+namanya)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "mother", None),
-    (re.compile(r"\b(?i:(?:ayah|bapak|papa)(?:ku|\s+(?:saya|aku))(?:\s+namanya)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "father", None),
-    (re.compile(r"\b(?i:(?:kakak|adik|adek)(?:ku|\s+(?:saya|aku))(?:\s+namanya)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "sibling", None),
-    (re.compile(r"\b(?i:sahabat(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "best_friend", None),
-    (re.compile(r"\b(?i:teman\s+(?:kampus|kuliah|sekelas|kelas)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "classmate", "teman kampus"),
-    (re.compile(r"\b(?i:(?:rekan\s+kerja|teman\s+(?:kerja|kantor))(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "colleague", "rekan kerja"),
-    (re.compile(r"\b(?i:(?:teman|temen)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "friend", None),
-    (re.compile(r"\b(?i:dosen(?:\s+pembimbing)?(?:ku|\s+(?:saya|aku))(?:\s+namanya)?)\s+((?:(?:Pak|Bu|Prof\.?)\s+)?[A-Z][a-zA-Z'\-]{1,22})\b"), "lecturer", None),
-    (re.compile(r"\b(?i:mentor(?:ku|\s+(?:saya|aku))(?:\s+namanya)?)\s+((?:(?:Mas|Mbak|Pak|Bu)\s+)?[A-Z][a-zA-Z'\-]{1,22})\b"), "mentor", None),
+    (re.compile(r"\b(?i:my\s+(?:partner|girlfriend|boyfriend)(?:'s\s+name)?\s+is)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "partner", None),
+    (re.compile(r"\b(?i:(?:nama\s+)?(?:ibu|mama|bunda)(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "mother", None),
+    (re.compile(r"\b(?i:(?:nama\s+)?(?:ayah|bapak|papa)(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "father", None),
+    (re.compile(r"\b(?i:(?:nama\s+)?(?:kakak|adik|adek)(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "sibling", None),
+    (re.compile(r"\b(?i:(?:nama\s+)?sahabat(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "best_friend", None),
+    (re.compile(r"\b(?i:(?:nama\s+)?teman\s+(?:kampus|kuliah|sekelas|kelas)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "classmate", "teman kampus"),
+    (re.compile(r"\b(?i:(?:nama\s+)?(?:rekan\s+kerja|teman\s+(?:kerja|kantor))(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "colleague", "rekan kerja"),
+    (re.compile(r"\b(?i:(?:nama\s+)?(?:teman|temen)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "friend", None),
+    (re.compile(r"\b(?i:(?:nama\s+)?dosen(?:\s+pembimbing)?(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+((?:(?:Pak|Bu|Prof\.?)\s+)?[A-Z][a-zA-Z'\-]{1,22})\b"), "lecturer", None),
+    (re.compile(r"\b(?i:(?:nama\s+)?mentor(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+((?:(?:Mas|Mbak|Pak|Bu)\s+)?[A-Z][a-zA-Z'\-]{1,22})\b"), "mentor", None),
 )
 
 _PERSON_NAME_BEFORE_ROLE_PATTERNS: tuple[tuple[re.Pattern[str], str, Optional[str]], ...] = (
@@ -567,9 +568,74 @@ _PERSON_NAME_BEFORE_ROLE_PATTERNS: tuple[tuple[re.Pattern[str], str, Optional[st
     (re.compile(r"\b([A-Z][a-zA-Z'\-]{1,22})\s*(?:,\s*|\s+(?i:itu|adalah)\s+)?(?i:(?:teman|temen)(?:ku|\s+(?:saya|aku|gue)))\b"), "friend", None),
 )
 
-_PERSON_ALIAS_PATTERNS: tuple[re.Pattern[str], ...] = (
+# Explicit pair-alias patterns: (pattern, target_first_bool, set_preferred_bool)
+# e.g., "Cinta itu aku panggil Cici", "Aku biasa manggil Cinta Cici", "Cici itu panggilan untuk Cinta"
+_PERSON_EXPLICIT_PAIR_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
+    (
+        re.compile(
+            r"\b([A-Z][a-zA-Z'\-]{1,22})\s+(?i:(?:itu\s+)?(?:biasa|sering)?\s*(?:aku|saya|gue|ku)?\s*(?:panggil|manggil|kupanggil|manggilnya|panggilnya|dipanggil)(?:\s+(?:dengan|sebagai|itu))?)\s+"
+            r"[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
+        ),
+        True,
+        True,
+    ),
+    (
+        re.compile(
+            r"\b(?i:(?:aku|saya|gue)\s+(?:biasa|sering|suka)?\s*(?:panggil|manggil))\s+"
+            r"([A-Z][a-zA-Z'\-]{1,22})\s+(?i:(?:itu|dengan|sebagai|jadi)?\s*)?"
+            r"[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
+        ),
+        True,
+        True,
+    ),
+    (
+        re.compile(
+            r"\b([A-Z][a-zA-Z'\-]{1,20})\s+(?i:(?:itu|adalah)\s+(?:nama\s+)?panggilan(?:\s+(?:untuk|buat|dari|nya))?)\s+"
+            r"([A-Z][a-zA-Z'\-]{1,22})\b"
+        ),
+        False,
+        True,
+    ),
+    (
+        re.compile(
+            r"\b([A-Z][a-zA-Z'\-]{1,22})\s+(?i:(?:dan|sama)\s+)([A-Z][a-zA-Z'\-]{1,22})\s+"
+            r"(?i:(?:itu\s+|adalah\s+)?orang\s+yang\s+sama)\b"
+        ),
+        True,
+        False,
+    ),
+)
+
+# Inline / anaphoric alias patterns: (pattern, sets_preferred_reference_bool)
+_PERSON_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
+    (
+        re.compile(
+            r"\b(?i:(?:aku|saya|gue)\s+(?:biasa|sering|suka)?\s*(?:manggil|panggil)\s+(?:dia|orangnya|beliau|nya)|"
+            r"(?:aku|saya|gue)\s+(?:biasa|sering)?\s*(?:manggilnya|panggilnya)|"
+            r"kupanggil|"
+            r"biasa\s+(?:aku|saya|gue)\s+(?:manggil|panggil)\s+dia|"
+            r"i\s+(?:usually\s+)?call\s+(?:him|her|them))\s+"
+            r"(?i:(?:dengan|itu)\s+)?[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
+        ),
+        True,
+    ),
+    (
+        re.compile(
+            r"\b(?i:(?:nama\s+)?panggilannya(?:\s+adalah|\s+itu)?|biasa\s+dipanggil|sering\s+dipanggil|dipanggil(?:\s+nya)?)\s+"
+            r"[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
+        ),
+        True,
+    ),
+)
+
+# Explicit alias correction patterns: "bukan Cici, panggilannya Caca" / "panggilan Cinta bukan Cici tapi Caca"
+_PERSON_ALIAS_CORRECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?i:(?:biasa\s+(?:aku\s+|saya\s+)?(?:dipanggil|panggil\s+dia)|panggilannya|sering\s+dipanggil|dipanggil))\s+"
+        r"\b(?i:(?:nama\s+)?panggilan(?:nya|\s+[A-Z][a-zA-Z'\-]{1,22})?\s+bukan)\s+([A-Z][a-zA-Z'\-]{1,20})"
+        r"\s*(?:,?\s*(?i:tapi|tetapi|melainkan|sebenarnya)\s+)([A-Z][a-zA-Z'\-]{1,20})\b"
+    ),
+    re.compile(
+        r"\b(?i:bukan)\s+([A-Z][a-zA-Z'\-]{1,20})\s*,\s*(?i:(?:nama\s+)?panggilannya|(?:aku|saya|gue)\s+(?:biasa\s+)?(?:manggil|panggil)(?:nya|\s+dia))\s+"
         r"([A-Z][a-zA-Z'\-]{1,20})\b"
     ),
 )
@@ -589,32 +655,92 @@ _ISSUE_RESOLVED_RE = re.compile(
 
 _EXPLICIT_STORY_SAVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:tolong\s+|bisa\s+)?(?:ingat(?:kan|in)?|simpan(?:kan)?|catat(?:kan)?)\s+"
-        r"(?:cerita(?:\s+penting)?|hal|kisah|masalah|pembahasan|curhat(?:an)?|pengalaman|ini|tadi|ya)\b",
+        r"\b(?:tolong\s+|bisa\s+)?(?:ingat(?:kan|in|-ingat)?|diingat|simpan(?:kan)?|disimpan|catat(?:kan)?|dicatat|save)\s+"
+        r"(?:dulu\s+|aja\s+|dong\s+|deh\s+|ya\s+)?"
+        r"(?:cerita(?:\s+penting|\s+aku|\s+saya|\s+ku|\s+ini|\s+tadi)?|curhat(?:an)?(?:ku)?|obrolan(?:\s+ini|\s+kita)?|"
+        r"percakapan(?:\s+ini|\s+kita)?|hal(?:\s+ini)?|kisah(?:\s+ini)?|masalah(?:\s+ini)?|pembahasan(?:\s+ini)?|"
+        r"pengalaman(?:\s+ini)?|apa\s+yang\s+(?:baru\s+)?(?:aku|saya|gue)\s+cerita(?:in|kan)?|ini|tadi|ya|dulu|dong|aja|ke\s+memori|di\s+memori)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:aku|saya|gue)\s+(?:ingin|mau|pengen)\s+kamu\s+(?:mengingat|ingat|menyimpan|simpan)\b",
+        r"\b(?:masukin|masukkan|taruh|simpan)\s+(?:ini\s+|cerita\s+ini\s+|tadi\s+)?(?:ke|di)\s+(?:dalam\s+)?memori\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:kita\s+)?lanjut(?:kan|in)?\s+(?:(?:pembahasan|cerita|obrolan|topik)(?:\s+ini)?|ini)\s+"
+        r"\b(?:aku|saya|gue)\s+(?:ingin|mau|pengen)\s+kamu\s+(?:mengingat|ingat|menyimpan|simpan|mencatat|catat)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:kita\s+)?(?:lanjut(?:kan|in)?|bahas\s+lagi)\s+(?:(?:pembahasan|cerita|obrolan|topik)(?:\s+ini)?|ini|lagi)?\s*"
         r"(?:nanti|besok|lain\s+kali|di\s+sesi\s+(?:berikutnya|selanjutnya|lain))\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:agar|supaya|biar)\s+(?:bisa\s+)?(?:kita\s+)?lanjut(?:kan|in)?\s+(?:nanti|besok|di\s+sesi\s+(?:berikutnya|selanjutnya))\b",
+        r"\b(?:nanti|besok|lain\s+kali|di\s+sesi\s+(?:berikutnya|selanjutnya|lain))\s+"
+        r"(?:kita\s+)?(?:lanjut(?:kan|in)?|bahas\s+lagi|ngobrol\s+lagi)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku)|jangan\s+sampai\s+lupa|jangan\s+lupa\s+(?:cerita|hal|pembahasan|ini|tadi))\b",
+        r"\b(?:agar|supaya|biar)\s+(?:bisa\s+)?(?:kita\s+)?(?:lanjut(?:kan|in)?|dilanjut(?:kan|in)?|dibahas\s+lagi)\s+"
+        r"(?:nanti|besok|lain\s+kali|di\s+sesi\s+(?:berikutnya|selanjutnya|lain))\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:ingat\s+ya\b|please\s+(?:remember|save)\s+(?:this\s+)?(?:story|topic|conversation)|save\s+this\s+for\s+(?:later|next\s+session))\b",
+        r"\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku|buat\s+aku)|jangan\s+sampai\s+lupa|jangan\s+dilupa(?:in|kan)|"
+        r"jangan\s+lupa\s+(?:ya|cerita|hal|pembahasan|obrolan|ini|tadi))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:ingat\s+ya\b|diingat\s+ya\b|simpan\s+ya\b|disimpan\s+ya\b|tolong\s+diingat\b|tolong\s+disimpan\b|"
+        r"please\s+(?:remember|save)\s+(?:this\s+)?(?:story|topic|conversation)|save\s+this\s+for\s+(?:later|next\s+session))\b",
         re.IGNORECASE,
     ),
 )
+
+_STORY_BACKREF_RE = re.compile(
+    r"\b(?:tadi|itu|cerita\s+ini|hal\s+ini|pembahasan\s+ini|masalah\s+ini|obrolan\s+ini|"
+    r"percakapan\s+ini|yang\s+baru|sebelumnya|di\s+atas)\b",
+    re.IGNORECASE,
+)
+
+_FIRST_PERSON_SUBSTANTIVE_NARRATIVE_RE = re.compile(
+    r"\b(?:aku|saya|gue|gw)\b.*\b(?:pernah|waktu\s+itu|akhir-akhir\s+ini|belakangan\s+ini|"
+    r"jujur|sebenarnya|rasanya|kepikiran|overthinking|takut|cemas|sedih|capek|lelah|bingung|"
+    r"sendirian|terbebani|gagal|kecewa|khawatir|cerita|curhat|mengalami|merasa)\b",
+    re.IGNORECASE,
+)
+
+_PERSPECTIVE_PRONOUN_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bdiriku\b", re.IGNORECASE), "dirinya"),
+    (re.compile(r"\bkemampuanku\b", re.IGNORECASE), "kemampuannya"),
+    (re.compile(r"\bperasaanku\b", re.IGNORECASE), "perasaannya"),
+    (re.compile(r"\bpikiranku\b", re.IGNORECASE), "pikirannya"),
+    (re.compile(r"\bkeraguanku\b", re.IGNORECASE), "keraguannya"),
+    (re.compile(r"\bceritaku\b", re.IGNORECASE), "ceritanya"),
+    (re.compile(r"\bmasalahku\b", re.IGNORECASE), "masalahnya"),
+    (re.compile(r"\bhidupku\b", re.IGNORECASE), "hidupnya"),
+    (re.compile(r"\btemanku\b", re.IGNORECASE), "temannya"),
+    (re.compile(r"\bpacarku\b", re.IGNORECASE), "pacarnya"),
+    (re.compile(r"\bmantanku\b", re.IGNORECASE), "mantannya"),
+    (re.compile(r"\bkeluargaku\b", re.IGNORECASE), "keluarganya"),
+    (re.compile(r"\b(?:aku|saya|gue|gw)\b", re.IGNORECASE), "pengguna"),
+)
+
+
+def _normalize_episode_summary_perspective(text: str) -> str:
+    """Convert raw first-person user phrasing into clear user-attributed third-person framing.
+
+    Prevents Qwen3.5 from confusing the user's 'diriku'/'aku' with CASSANDRA's own identity.
+    """
+    out = _clean_phrase(text, max_len=320)
+    if not out:
+        return out
+    for pat, repl in _PERSPECTIVE_PRONOUN_SUBS:
+        out = pat.sub(repl, out)
+    # Capitalize leading 'pengguna' cleanly
+    if out.startswith("pengguna "):
+        out = "Pengguna " + out[len("pengguna "):]
+    return _clean_phrase(out, max_len=320)
 
 _EXPLICIT_STORY_FORGET_RE = re.compile(
     r"\b(?:tolong\s+|bisa\s+)?(?:lupakan|hapus(?:kan)?|jangan\s+ingat(?:\s+lagi)?)\s+"
@@ -630,6 +756,22 @@ _META_SAVE_STRIP_RE = re.compile(
     r"|\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku)|jangan\s+sampai\s+lupa|jangan\s+lupa\s+(?:cerita|hal|pembahasan|ini|tadi))\b)",
     re.IGNORECASE,
 )
+
+
+_STORY_DEVELOPMENT_RE = re.compile(
+    r"\b(?:ada\s+perkembangan(?:\s+baru)?|perkembangan\s+(?:baru|terbaru)|update\s+(?:soal|tentang|cerita|terbaru)"
+    r"|sekarang\s+(?:pandanganku|aku\s+mulai|rasanya|situasinya|akhirnya)|ternyata\s+(?:sekarang|kemarin|tadi)"
+    r"|barusan\s+ada\s+kabar|soal\s+(?:cerita|masalah)\s+(?:yang\s+)?kemarin)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_story_development_intent(text: str) -> bool:
+    """Return True when the user reports a new development or perspective shift on an ongoing story."""
+    cleaned = (text or "").strip()
+    if len(cleaned.split()) < 5:
+        return False
+    return bool(_STORY_DEVELOPMENT_RE.search(cleaned))
 
 
 def detect_explicit_story_save_intent(text: str) -> bool:
@@ -810,6 +952,9 @@ _NAME_BLACKLIST: frozenset[str] = frozenset(
         "siapa", "apa", "mana", "dimana", "kapan", "kenapa", "bagaimana",
         "who", "what", "where", "when", "why", "how", "namamu", "namaku",
         "berbeda", "beda", "sama", "lain", "bukanlah",
+        "gue", "gw", "dia", "mereka", "beliau", "pacar", "pacarku",
+        "pasangan", "pasanganku", "mantan", "mantanku", "nama", "panggilan",
+        "biasa", "sering", "orangnya",
     }
 )
 
@@ -1500,13 +1645,54 @@ class MemoryExtractor:
                 return False
             return True
 
-        # Extract any inline alias hints ("biasa dipanggil Din")
-        inline_aliases: list[str] = []
-        for a_pat in _PERSON_ALIAS_PATTERNS:
+        # Build synthetic recent-turn history for multi-turn pronoun & alias resolution
+        recent_history: list[dict[str, str]] = [
+            {"role": "user", "content": str(m)}
+            for m in (recent_user_messages or ())
+            if str(m or "").strip() and str(m).strip() != text
+        ]
+
+        # Extract any inline alias hints ("Aku biasa manggil dia Cici", "biasa dipanggil Din")
+        inline_aliases: list[tuple[str, bool]] = []
+        seen_inline_norms: set[str] = set()
+        for a_pat, sets_pref in _PERSON_ALIAS_PATTERNS:
             for am in a_pat.finditer(text):
                 alias_cand = _clean_phrase(am.group(1), max_len=30)
-                if _valid_third_party_name(alias_cand):
-                    inline_aliases.append(alias_cand)
+                if _valid_third_party_name(alias_cand) and alias_cand.lower() not in seen_inline_norms:
+                    seen_inline_norms.add(alias_cand.lower())
+                    inline_aliases.append((alias_cand, sets_pref))
+
+        # 2A-0. Explicit alias correction ("Panggilan X bukan Y, tapi Z" / "Bukan Y, panggilannya Z")
+        for corr_pat in _PERSON_ALIAS_CORRECTION_PATTERNS:
+            cm = corr_pat.search(text)
+            if cm:
+                wrong_alias = _clean_phrase(cm.group(1), max_len=30)
+                right_alias = _clean_phrase(cm.group(2), max_len=30)
+                if _valid_third_party_name(wrong_alias) and _valid_third_party_name(right_alias):
+                    res_corr = store.resolve_person_references(text, history=recent_history)
+                    target_corr = res_corr.matched_people[0] if len(res_corr.matched_people) == 1 else None
+                    if target_corr is None:
+                        # Try resolving directly by the wrong alias
+                        res_wrong = store.resolve_person_references(wrong_alias)
+                        if len(res_wrong.matched_people) == 1:
+                            target_corr = res_wrong.matched_people[0]
+                    if target_corr is not None:
+                        try:
+                            store.remove_person_alias(target_corr.person_id, wrong_alias)
+                            updated_p = store.add_person_alias(
+                                target_corr.person_id,
+                                right_alias,
+                                set_as_preferred=True,
+                                source="explicit_user_alias_correction",
+                                source_request_id=source_request_id,
+                            )
+                            if updated_p.person_id not in touched_ids:
+                                touched_ids.add(updated_p.person_id)
+                                touched_people.append(updated_p)
+                                people_count += 1
+                        except Exception as exc:
+                            logger.debug("Alias correction skipped: %s", exc)
+                break
 
         # 2A. Relationship transitions ("aku sama Nabila sudah putus")
         for pat, new_rel, new_status, note in _RELATIONSHIP_TRANSITION_PATTERNS:
@@ -1537,15 +1723,20 @@ class MemoryExtractor:
                     nm = _clean_phrase(m.group(1), max_len=50)
                     if not _valid_third_party_name(nm):
                         continue
-                    # Attach inline alias ONLY if not identical to canonical name
                     aliases_for_person = [
-                        a for a in inline_aliases if a.lower() != nm.lower()
+                        a for a, _sp in inline_aliases if a.lower() != nm.lower()
                     ]
+                    pref_ref = next(
+                        (a for a, sp in inline_aliases if sp and a.lower() != nm.lower()),
+                        None,
+                    )
                     try:
                         p, _act = store.upsert_person(
                             canonical_name=nm,
                             relationship_to_user=rel,
                             aliases=aliases_for_person,
+                            preferred_reference=pref_ref,
+                            alias_source="explicit_user_alias",
                             relationship_status="ended" if rel == "ex_partner" else "active",
                             disambiguator=disamb,
                             source_request_id=source_request_id,
@@ -1559,31 +1750,104 @@ class MemoryExtractor:
                     except Exception as exc:
                         logger.debug("Person introduction skipped: %s", exc)
 
-        # 2C. If inline alias was stated for an already known person mentioned in text
-        if inline_aliases and not touched_people:
-            resolved = store.resolve_person_references(text)
-            if len(resolved.matched_people) == 1:
-                target_p = resolved.matched_people[0]
-                new_aliases = list(target_p.aliases)
-                changed = False
-                for a in inline_aliases:
-                    if a.lower() != target_p.canonical_name.lower() and a.lower() not in {x.lower() for x in new_aliases}:
-                        new_aliases.append(a)
-                        changed = True
-                if changed:
-                    updated_p = store.update_person(target_p.person_id, aliases=new_aliases)
-                    touched_ids.add(updated_p.person_id)
-                    touched_people.append(updated_p)
-                    people_count += 1
+        # 2B-2. Explicit pair-alias statements ("Cinta itu aku panggil Cici", "Cinta dan Cici itu orang yang sama")
+        for pair_pat, target_first, sets_pref in _PERSON_EXPLICIT_PAIR_ALIAS_PATTERNS:
+            for pm in pair_pat.finditer(text):
+                name_a = _clean_phrase(pm.group(1), max_len=40)
+                name_b = _clean_phrase(pm.group(2), max_len=40)
+                if not (_valid_third_party_name(name_a) and _valid_third_party_name(name_b)):
+                    continue
+                if name_a.lower() == name_b.lower():
+                    continue
+                target_nm = name_a if target_first else name_b
+                alias_nm = name_b if target_first else name_a
+                res_t = store.resolve_person_references(target_nm)
+                res_a = store.resolve_person_references(alias_nm)
+                # If both already exist as separate active records, merge non-destructively!
+                if (
+                    len(res_t.matched_people) == 1
+                    and len(res_a.matched_people) == 1
+                    and res_t.matched_people[0].person_id != res_a.matched_people[0].person_id
+                ):
+                    try:
+                        merged = store.merge_people(
+                            res_t.matched_people[0].person_id,
+                            res_a.matched_people[0].person_id,
+                        )
+                        if sets_pref:
+                            merged = store.set_preferred_reference(
+                                merged.person_id,
+                                alias_nm,
+                                source="explicit_user_alias",
+                                source_request_id=source_request_id,
+                            )
+                        if merged.person_id not in touched_ids:
+                            touched_ids.add(merged.person_id)
+                            touched_people.append(merged)
+                            people_count += 1
+                    except Exception as exc:
+                        logger.debug("Pair alias merge skipped: %s", exc)
+                elif len(res_t.matched_people) == 1:
+                    try:
+                        updated_p = store.add_person_alias(
+                            res_t.matched_people[0].person_id,
+                            alias_nm,
+                            set_as_preferred=sets_pref,
+                            source="explicit_user_alias",
+                            source_request_id=source_request_id,
+                        )
+                        if updated_p.person_id not in touched_ids:
+                            touched_ids.add(updated_p.person_id)
+                            touched_people.append(updated_p)
+                            people_count += 1
+                    except Exception as exc:
+                        logger.debug("Pair alias link skipped: %s", exc)
+                elif len(res_a.matched_people) == 1:
+                    try:
+                        updated_p = store.add_person_alias(
+                            res_a.matched_people[0].person_id,
+                            target_nm,
+                            set_as_preferred=False,
+                            source="explicit_user_alias",
+                            source_request_id=source_request_id,
+                        )
+                        if updated_p.person_id not in touched_ids:
+                            touched_ids.add(updated_p.person_id)
+                            touched_people.append(updated_p)
+                            people_count += 1
+                    except Exception as exc:
+                        logger.debug("Reverse pair alias link skipped: %s", exc)
 
-        # Resolve existing people mentioned in this message for episode/thread linking
+        # 2C. If inline/anaphoric alias was stated ("Aku biasa manggil dia Cici") for a known person
+        if inline_aliases and not touched_people:
+            resolved = store.resolve_person_references(text, history=recent_history)
+            if len(resolved.matched_people) == 1 and not resolved.ambiguous:
+                target_p = resolved.matched_people[0]
+                for alias_val, sets_pref in inline_aliases:
+                    if alias_val.lower() != target_p.canonical_name.lower():
+                        try:
+                            target_p = store.add_person_alias(
+                                target_p.person_id,
+                                alias_val,
+                                set_as_preferred=sets_pref,
+                                source="explicit_user_alias",
+                                source_request_id=source_request_id,
+                            )
+                            if target_p.person_id not in touched_ids:
+                                touched_ids.add(target_p.person_id)
+                                touched_people.append(target_p)
+                                people_count += 1
+                        except Exception as exc:
+                            logger.debug("Inline alias update skipped: %s", exc)
+
+        # Resolve existing people mentioned in this message (with multi-turn history!) for episode/thread linking
         linked_people = list(touched_people)
         if not linked_people:
-            resolved = store.resolve_person_references(text)
+            resolved = store.resolve_person_references(text, history=recent_history)
             if resolved.matched_people and not resolved.ambiguous:
                 linked_people = list(resolved.matched_people)
         linked_pids = [p.person_id for p in linked_people]
-        linked_names = [p.canonical_name for p in linked_people]
+        linked_names = [p.effective_reference for p in linked_people]
 
         # 3A. Issue / Thread Resolution ("masalah sama Dina sudah selesai, kami sudah baikan")
         if _ISSUE_RESOLVED_RE.search(text):
@@ -1672,11 +1936,15 @@ class MemoryExtractor:
         # turn is primarily a meta-instruction.
         story_source_text = text
         continuation_note: Optional[str] = None
+        recovered_count = 0
         if explicit_story_save:
             meta_stripped = _WS_RE.sub(" ", _META_SAVE_STRIP_RE.sub(" ", text)).strip(_PUNCT_STRIP)
-            if len(meta_stripped.split()) < 6 and recent_user_messages:
+            needs_prior_recovery = (
+                len(meta_stripped.split()) < 12 or bool(_STORY_BACKREF_RE.search(text))
+            )
+            if needs_prior_recovery and recent_user_messages:
                 prior_chunks: list[str] = []
-                for prev_msg in reversed(list(recent_user_messages)[-4:]):
+                for prev_msg in reversed(list(recent_user_messages)[-5:]):
                     prev_clean = (prev_msg or "").strip()
                     if not prev_clean or prev_clean == text:
                         continue
@@ -1684,13 +1952,15 @@ class MemoryExtractor:
                         continue
                     if len(prev_clean.split()) >= 4:
                         prior_chunks.append(prev_clean)
-                    if len(prior_chunks) >= 2:
+                    if len(prior_chunks) >= 3:
                         break
                 if prior_chunks:
                     prior_chunks.reverse()
+                    recovered_count = len(prior_chunks)
                     story_source_text = " ".join(prior_chunks)
-                    if len(meta_stripped.split()) >= 3:
-                        story_source_text = f"{story_source_text} ({meta_stripped})"
+                    if len(meta_stripped.split()) >= 4 and not _STORY_BACKREF_RE.fullmatch(meta_stripped):
+                        story_source_text = f"{story_source_text}. {meta_stripped}"
+            meta["preceding_user_messages_recovered"] = recovered_count
             continuation_note = "Pengguna meminta menyimpan cerita ini untuk dilanjutkan pada sesi berikutnya."
             # Also resolve people mentioned in recovered prior story context
             if not linked_people and story_source_text != text:
@@ -1724,6 +1994,39 @@ class MemoryExtractor:
                 detected_topic = "personal_story"
                 if any(p.relationship_to_user == "ex_partner" for p in linked_people):
                     sensitive_for_greeting = True
+
+        # Substantive first-person personal narrative (>= 14 words with experience/reflection cue)
+        if (
+            detected_topic is None
+            and len(story_source_text.split()) >= 14
+            and _FIRST_PERSON_SUBSTANTIVE_NARRATIVE_RE.search(story_source_text)
+        ):
+            detected_topic = "personal_story"
+
+        is_story_development = detect_story_development_intent(text)
+        # If user reports a new development on an ongoing story without explicit topic keywords,
+        # attach to the unambiguous ongoing thread (never merge unrelated topics).
+        matching_ongoing_episode = None
+        if is_story_development or (explicit_story_save and recovered_count > 0):
+            active_eps = (
+                store.list_episodes(status="active", person_id=linked_pids[0], limit=5)
+                if linked_pids
+                else store.list_episodes(status="active", limit=5)
+            )
+            if detected_topic is not None:
+                for cand_ep in active_eps:
+                    if cand_ep.topic == detected_topic:
+                        matching_ongoing_episode = cand_ep
+                        break
+            elif is_story_development and len(active_eps) == 1:
+                matching_ongoing_episode = active_eps[0]
+                detected_topic = matching_ongoing_episode.topic
+            elif is_story_development and active_eps:
+                # Match via longitudinal search when multiple episodes exist
+                dev_hits = store.search_longitudinal(text, limit=2)
+                if dev_hits["episodes"]:
+                    matching_ongoing_episode = dev_hits["episodes"][0]
+                    detected_topic = matching_ongoing_episode.topic
 
         # High-priority fallback: NEVER silently drop an explicit user save request!
         if detected_topic is None and explicit_story_save:
@@ -1785,7 +2088,14 @@ class MemoryExtractor:
             elif _ADVICE_MODE_CUE_RE.search(story_source_text) or _ADVICE_MODE_CUE_RE.search(text):
                 pref_mode = "seeking_advice"
 
-            concise_summary = _clean_phrase(story_source_text, max_len=320)
+            from continual_learning.memory.narrative_context import extract_narrative_structure
+
+            narrative = extract_narrative_structure(
+                story_source_text,
+                people_names=linked_names,
+                explicit_feelings=feelings_str,
+            )
+            concise_summary = narrative.summary
             if len(concise_summary) < 6:
                 self._manager.record_write_event(
                     event_id=we_id,
@@ -1828,27 +2138,72 @@ class MemoryExtractor:
             )
 
             try:
-                ep, ep_action = store.record_episode(
-                    topic=detected_topic,
-                    summary=concise_summary,
-                    people_ids=linked_pids,
-                    user_stated_feelings=feelings_str,
-                    user_intent=(
-                        "wants_future_continuation"
-                        if explicit_story_save and pref_mode == "unspecified"
-                        else (pref_mode if pref_mode != "unspecified" else None)
-                    ),
-                    unresolved_context=unresolved_hint,
-                    importance=importance,
-                    source_request_id=source_request_id,
-                    confidence=1.0 if explicit_story_save else 0.86,
-                    extraction_provenance="explicit_user_save" if explicit_story_save else "automatic",
-                    requested_continuation=continuation_note,
-                    resolution_state="unresolved" if (explicit_story_save or unresolved_hint) else "active",
-                    now_utc=now_utc,
-                )
-                if ep_action == "saved":
-                    episodes_count += 1
+                if matching_ongoing_episode is not None and (is_story_development or explicit_story_save):
+                    # Exact idempotent retry of the same request_id -> do not re-append
+                    if source_request_id and matching_ongoing_episode.source_request_id == source_request_id:
+                        ep = matching_ongoing_episode
+                        ep_action = "duplicate"
+                    else:
+                        dev_text = (
+                            narrative.summary
+                            if is_story_development
+                            else (
+                                narrative.key_facts[-1]
+                                if narrative.key_facts
+                                else narrative.summary
+                            )
+                        )
+                        ep = store.append_episode_development(
+                            matching_ongoing_episode.episode_id,
+                            development_text=dev_text,
+                            new_facts=narrative.key_facts,
+                            new_perspective=narrative.user_perspective,
+                            new_feelings=feelings_str,
+                            new_unresolved=unresolved_hint,
+                            requested_continuation=continuation_note,
+                            extraction_provenance=(
+                                "explicit_user_save" if explicit_story_save else matching_ongoing_episode.extraction_provenance
+                            ),
+                            change_type=(
+                                "session_development" if is_story_development else "explicit_save_enriched"
+                            ),
+                            reason=(
+                                "Perkembangan baru dilaporkan pengguna."
+                                if is_story_development
+                                else "Diperkaya lewat permintaan simpan eksplisit."
+                            ),
+                            source_request_id=source_request_id,
+                            now_utc=now_utc,
+                        )
+                        ep_action = "updated"
+                        episodes_count += 1
+                else:
+                    ep, ep_action = store.record_episode(
+                        topic=detected_topic,
+                        summary=concise_summary,
+                        people_ids=linked_pids,
+                        user_stated_feelings=feelings_str,
+                        user_intent=(
+                            "wants_future_continuation"
+                            if explicit_story_save and pref_mode == "unspecified"
+                            else (pref_mode if pref_mode != "unspecified" else None)
+                        ),
+                        unresolved_context=unresolved_hint,
+                        importance=importance,
+                        source_request_id=source_request_id,
+                        confidence=1.0 if explicit_story_save else 0.86,
+                        extraction_provenance="explicit_user_save" if explicit_story_save else "automatic",
+                        requested_continuation=continuation_note,
+                        resolution_state="unresolved" if (explicit_story_save or unresolved_hint) else "active",
+                        background_context=narrative.background_context,
+                        key_facts=narrative.key_facts,
+                        user_perspective=narrative.user_perspective,
+                        user_concerns=narrative.user_concerns,
+                        already_discussed=narrative.already_discussed,
+                        now_utc=now_utc,
+                    )
+                    if ep_action == "saved":
+                        episodes_count += 1
 
                 if linked_names:
                     thread_title = f"Cerita bersama {', '.join(linked_names[:2])}"
@@ -1937,6 +2292,53 @@ class MemoryExtractor:
         """
         _ = assistant_response  # Only extract from explicit user statements, never assistant hallucinations
         start_ts = time.perf_counter()
+
+        # M5.3.4: Never misclassify explicit interaction-rule commands as personal_story!
+        try:
+            from continual_learning.memory.interaction_rules import (
+                extract_interaction_rule_command,
+                extract_interaction_rule_delete_command,
+            )
+
+            if (
+                extract_interaction_rule_command(user_message) is not None
+                or extract_interaction_rule_delete_command(user_message) is not None
+            ):
+                elapsed = (time.perf_counter() - start_ts) * 1000.0
+                return ExtractionBatchResult(
+                    source_request_id=source_request_id,
+                    status="no_candidates",
+                    latency_ms=round(elapsed, 2),
+                    write_state="committed",
+                )
+        except Exception:
+            pass
+
+        # M5.3.4 Section 8: Deduplicate sync pre-commit + async post-turn extraction
+        # for the exact same source_request_id so one save produces ONE write event!
+        if source_request_id:
+            try:
+                recent_evs = self._manager.list_write_events(limit=15)
+                for ev in recent_evs:
+                    if (
+                        ev.get("source_request_id") == source_request_id
+                        and ev.get("state") == "committed"
+                    ):
+                        elapsed = (time.perf_counter() - start_ts) * 1000.0
+                        return ExtractionBatchResult(
+                            source_request_id=source_request_id,
+                            status="completed",
+                            duplicate_count=1,
+                            latency_ms=round(elapsed, 2),
+                            write_state="committed",
+                            write_event_id=str(ev.get("event_id") or "") or None,
+                            explicit_save_requested=detect_explicit_story_save_intent(user_message),
+                            explicit_save_committed=True,
+                            explicit_save_topic=str(ev.get("topic") or "") or None,
+                        )
+            except Exception:
+                pass
+
         explicit_story_save = detect_explicit_story_save_intent(user_message)
         write_meta: dict[str, Any] = {}
 

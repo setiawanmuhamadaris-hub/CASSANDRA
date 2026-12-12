@@ -146,6 +146,9 @@ _DECLINE_TOPIC_RE = re.compile(
 
 _CORRECTION_RE = re.compile(
     r"\b(?:bukan\s+(?:gitu|begitu|itu\s+maksud(?:ku|\s+saya)|karena\s+itu|soal\s+itu)"
+    r"|bukan\s+(?:aku|saya|gue|dia|[A-Za-zÀ-ÖØ-öø-ÿ'\-]{2,20})\s+yang\s+[^,.!?\n]{2,50}\s*,?\s*(?:tapi|tetapi|melainkan)"
+    r"|yang\s+[^,.!?\n]{2,50}\s+(?:itu\s+)?(?:dia|aku|saya|[A-Za-zÀ-ÖØ-öø-ÿ'\-]{2,20})\s*,\s*bukan\s+(?:aku|saya|gue|dia)"
+    r"|bukan\s+(?:kemarin|minggu\s+lalu|bulan\s+lalu|semalam)\s*,?\s*(?:tapi|tetapi|melainkan)"
     r"|nggak\s+(?:gitu|begitu)|gak\s+(?:gitu|begitu)|tidak\s+begitu"
     r"|kamu\s+(?:salah\s+(?:paham|tangkap|mengerti|duga|asumsi)|keliru)"
     r"|salah\s+(?:paham|tangkap)|maksud(?:ku|\s+saya)\s+bukan"
@@ -363,7 +366,7 @@ def _build_turn_instruction_block(
     memory_contradiction_detected: bool,
     pronoun_guidance: str = "",
 ) -> str:
-    """Build a compact, concrete per-turn directive card for Qwen3.5-2B."""
+    """Build a compact, concrete per-turn directive card for Qwen3.5."""
     level_labels = {
         ConversationLevel.CASUAL: "LEVEL 0 — CASUAL (ringan & santai)",
         ConversationLevel.CONVERSATIONAL: "LEVEL 1 — CONVERSATIONAL (mengenal bertahap & hangat)",
@@ -551,6 +554,7 @@ class ConversationDepthController:
             reason: str,
             max_questions: int,
             memory_allowed: bool = True,
+            temperature_cap: Optional[float] = None,
         ) -> ConversationStrategy:
             eff_length = length
             # Respect explicit user "singkat" request or stored brevity preference (unless deep talk explicitly requested)
@@ -574,7 +578,11 @@ class ConversationDepthController:
                 memory_contradiction_detected=memory_contradiction,
                 pronoun_guidance=pronoun_guidance,
             )
-            temp_cap = 0.60 if level == ConversationLevel.DEEP_TALK else 0.50
+            temp_cap = (
+                float(temperature_cap)
+                if temperature_cap is not None
+                else (0.60 if level == ConversationLevel.DEEP_TALK else 0.50)
+            )
             return ConversationStrategy(
                 conversation_level=level,
                 response_length=eff_length,
@@ -616,6 +624,7 @@ class ConversationDepthController:
                 reason="user_corrected_assumption",
                 max_questions=1,
                 memory_allowed=False,
+                temperature_cap=0.35,
             )
 
         # 3. User explicitly contradicts / updates stored personal memory

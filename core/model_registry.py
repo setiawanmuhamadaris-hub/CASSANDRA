@@ -1,6 +1,6 @@
 """SQLite-backed Model Registry for CASSANDRA.
 
-Tracks CASSANDRA's primary local GGUF model (``Qwen3.5-2B Q4_K_M`` via
+Tracks CASSANDRA's primary local GGUF model (``Qwen3.5-4B Q4_K_M`` via
 ``llama.cpp``) and future compatible LoRA adapter versions inside the local
 SQLite database (``data/cassandra.db``), computes deterministic SHA-256 hashes,
 enforces adapter-to-base compatibility guards, manages the single active model
@@ -138,7 +138,7 @@ def validate_adapter_compatibility(
     parent_model_id: Optional[str] = None,
     project_root: Optional[Path] = None,
 ) -> tuple[bool, str]:
-    """Reject incompatible adapter-to-base pairings (e.g., Qwen3-0.6B LoRA on Qwen3.5-2B)."""
+    """Reject incompatible adapter-to-base pairings (e.g., Qwen3-0.6B LoRA on Qwen3.5)."""
     if not adapter_path or not str(adapter_path).strip():
         return True, "Tanpa adapter"
 
@@ -150,7 +150,7 @@ def validate_adapter_compatibility(
 
     is_qwen35 = "qwen3.5" in clean_base or "qwen35" in clean_base
 
-    # Explicit guard: Qwen3-0.6B M1/M2 adapters are NEVER compatible with Qwen3.5-2B
+    # Explicit guard: Qwen3-0.6B M1/M2 adapters are NEVER compatible with Qwen3.5
     if is_qwen35 and (
         "qwen3-0.6b" in clean_parent_low
         or any(
@@ -160,7 +160,7 @@ def validate_adapter_compatibility(
     ):
         return (
             False,
-            "Adapter M1/M2 untuk Qwen/Qwen3-0.6B tidak kompatibel dengan Qwen/Qwen3.5-2B.",
+            f"Adapter M1/M2 untuk Qwen/Qwen3-0.6B tidak kompatibel dengan {base_model}.",
         )
 
     # Reject HF PEFT directory adapters on llama.cpp unless a verified .gguf LoRA file is supplied
@@ -628,20 +628,20 @@ class ModelRegistry:
             default_id = str(
                 reg_cfg.get("default_active_model_id")
                 or lc_cfg.get("model_alias")
-                or "qwen35-2b-q4-k-m"
+                or "qwen35-4b-q4-k-m"
             )
             base_id = str(
                 lc_cfg.get("base_model")
                 or cfg.get("model", {}).get("base_model")
-                or "Qwen/Qwen3.5-2B"
+                or "Qwen/Qwen3.5-4B"
             )
             self.register_model(
                 model_id=default_id,
-                display_name="Qwen3.5-2B Q4_K_M",
+                display_name="Qwen3.5-4B Q4_K_M",
                 base_model=base_id,
                 runtime_backend="llama.cpp",
                 quantization=str(lc_cfg.get("quantization", "Q4_K_M")),
-                model_path=lc_cfg.get("model_path", "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf"),
+                model_path=lc_cfg.get("model_path", "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf"),
                 model_sha256=lc_cfg.get("expected_sha256"),
                 context_length=int(lc_cfg.get("context_length", 4096)),
                 training_stage="base",
@@ -661,7 +661,7 @@ class ModelRegistry:
                     base_model=str(
                         item.get("base_model")
                         or cfg.get("model", {}).get("base_model")
-                        or "Qwen/Qwen3.5-2B"
+                        or "Qwen/Qwen3.5-4B"
                     ),
                     base_model_revision=item.get("base_model_revision"),
                     adapter_path=item.get("adapter_path"),
@@ -687,7 +687,7 @@ class ModelRegistry:
         if self.get_active_model() is None:
             default_id = str(
                 reg_cfg.get("default_active_model_id")
-                or (configured_ids[0] if configured_ids else "qwen35-2b-q4-k-m")
+                or (configured_ids[0] if configured_ids else "qwen35-4b-q4-k-m")
             )
             if self.get_model(default_id) is not None:
                 self.set_active_model(default_id)

@@ -53,6 +53,7 @@ class BackendGenerateRequest:
     timeout_s: Optional[float] = None
     formatted_text: Optional[str] = None
     thinking_disabled: bool = True
+    seed: Optional[int] = None
 
 
 @dataclass(frozen=True)

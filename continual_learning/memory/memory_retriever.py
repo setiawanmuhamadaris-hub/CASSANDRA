@@ -119,10 +119,12 @@ _EXPLICIT_ADDRESS_QUERY_RE = re.compile(
 )
 
 _EPISODE_RECALL_CUE_RE = re.compile(
-    r"\b(?:pernah\s+(?:ku|aku|saya)?\s*cerita(?:kan|in)?|cerita(?:ku|\s+yang\s+kemarin|\s+kemarin|\s+tadi|\s+lagi\s+soal)"
+    r"\b(?:pernah\s+(?:ku|aku|saya)?\s*cerita(?:kan|in)?|cerita(?:ku|\s+yang\s+kemarin|\s+kemarin|\s+tadi|\s+lagi\s+(?:soal|tentang))"
     r"|lanjut(?:kan|in)?\s+(?:cerita|bahas|pembahasan|obrolan|topik)"
-    r"|ingat\s+(?:nggak|gak|ga|tidak)?\s*(?:soal|tentang|cerita)"
-    r"|masalah(?:ku|\s+kemarin|\s+yang\s+kemarin|\s+yang\s+pernah)"
+    r"|pembahasan\s+(?:sebelumnya|kemarin|yang\s+kemarin)"
+    r"|ingat\s+(?:nggak|gak|ga|tidak)?\s*(?:soal|tentang|cerita|masalah)"
+    r"|masalah(?:ku|\s+itu|\s+kemarin|\s+yang\s+kemarin|\s+yang\s+pernah)"
+    r"|perkembangan\s+(?:baru|terbaru)|update\s+(?:soal|tentang)"
     r"|topik\s+(?:yang\s+)?kemarin|yang\s+kemarin|gimana\s+kelanjutan|kelanjutan(?:nya)?)\b",
     re.IGNORECASE,
 )
@@ -168,6 +170,7 @@ class RetrievalResult:
     ambiguous_candidates: tuple[Any, ...] = ()
     clarification_hint: Optional[str] = None
     sensitive_used: bool = False
+    focused_single_person: Optional[Any] = None
 
     @property
     def memory_ids(self) -> tuple[str, ...]:
@@ -458,22 +461,61 @@ class MemoryRetriever:
             for cand in resolution.ambiguous_candidates[:3]:
                 lines.append(f"- Kandidat orang: {cand.display_label}")
 
-        # 2. Directly resolved people -> pull their linked episodes & threads
+        # 2. Directly resolved people -> build compact grounded entity block & pull linked episodes/threads
         if matched_people:
-            for person in matched_people[:3]:
+            if len(matched_people) == 1 and not resolution.ambiguous:
+                person = matched_people[0]
                 rel_id = RELATIONSHIP_DISPLAY_ID.get(
                     person.relationship_to_user, person.relationship_to_user
                 )
-                alias_part = f", panggilan: {', '.join(person.aliases)}" if person.aliases else ""
-                disamb_part = f", konteks: {person.disambiguator}" if person.disambiguator else ""
+                pref_ref = person.effective_reference
+                all_names = list(person.all_names)
                 status_part = (
-                    f", status: {person.relationship_status}"
+                    f" [status: {person.relationship_status}]"
                     if person.relationship_status and person.relationship_status != "active"
                     else ""
                 )
+                disamb_part = f" ({person.disambiguator})" if person.disambiguator else ""
+                lines.append("CONFIRMED PERSON:")
                 lines.append(
-                    f"- Orang yang dikenal pengguna: {person.canonical_name} ({rel_id}{alias_part}{disamb_part}{status_part})"
+                    f"- Canonical name: {person.canonical_name} | User's preferred reference: {pref_ref} | Aliases: {', '.join(all_names)}"
                 )
+                lines.append(
+                    f"- Relationship to user: {rel_id}{disamb_part}{status_part} | Identity: One person, same person_id ({person.person_id})"
+                )
+                lines.append("REFERENCE GUIDANCE:")
+                same_note = (
+                    f" {' dan '.join(repr(nm) for nm in all_names[:4])} refer to the SAME single person."
+                    if len(all_names) >= 2
+                    else ""
+                )
+                lines.append(
+                    f'- Prefer "{pref_ref}" naturally.{same_note} Use singular "dia" when appropriate; '
+                    'Never refer to this single person as "mereka". Do not invent relationship details or boast about remembering.'
+                )
+            else:
+                lines.append(f"CONFIRMED PEOPLE ({len(matched_people[:3])} distinct individuals):")
+                for person in matched_people[:3]:
+                    rel_id = RELATIONSHIP_DISPLAY_ID.get(
+                        person.relationship_to_user, person.relationship_to_user
+                    )
+                    pref_ref = person.effective_reference
+                    alias_part = f", aliases: {', '.join(person.aliases)}" if person.aliases else ""
+                    disamb_part = f", konteks: {person.disambiguator}" if person.disambiguator else ""
+                    status_part = (
+                        f", status: {person.relationship_status}"
+                        if person.relationship_status and person.relationship_status != "active"
+                        else ""
+                    )
+                    lines.append(
+                        f"- {person.canonical_name} [person_id: {person.person_id[:8]}, preferred: {pref_ref}] "
+                        f"({rel_id}{alias_part}{disamb_part}{status_part})"
+                    )
+                lines.append(
+                    '- Multiple distinct people are involved; plural references such as "mereka" are valid when referring to them together.'
+                )
+
+            for person in matched_people[:3]:
                 for ep in store.list_episodes(status="non_deleted", person_id=person.person_id, limit=3):
                     if ep.episode_id not in seen_ep_ids:
                         seen_ep_ids.add(ep.episode_id)
@@ -569,30 +611,20 @@ class MemoryRetriever:
                             "tersebut belum tersimpan dan tanyakan bagian mana yang ingin diceritakan."
                         )
 
-        # Format episodic lines
-        for ep in episodes[:3]:
-            status_tag = "selesai" if ep.status == "resolved" else "aktif"
-            feel_part = f" | Perasaan saat itu: {ep.user_stated_feelings}" if ep.user_stated_feelings else ""
-            who_part = f" (terkait {', '.join(ep.people_names)})" if ep.people_names else ""
-            lines.append(
-                f"- Cerita pengguna [{ep.occurred_date}, {status_tag}]{who_part}: {ep.summary}{feel_part}"
+        # Format structured M5.3.4 narrative grounding context (CONFIRMED_USER_FACTS,
+        # USER_STATED_PERSPECTIVE, PREVIOUS_DISCUSSION, LATEST_DEVELOPMENT,
+        # UNRESOLVED_CONTEXT, UNKNOWN_INFORMATION) when episodes/threads are retrieved.
+        if episodes or threads:
+            from continual_learning.memory.narrative_context import (
+                build_structured_narrative_context,
             )
 
-        # Format thread lines (including already_explained so model does not re-ask!)
-        for th in threads[:2]:
-            status_tag = th.status
-            explained_part = (
-                f" | Sudah dijelaskan pengguna (jangan tanyakan ulang): {'; '.join(th.already_explained[-2:])}"
-                if th.already_explained
-                else ""
-            )
-            mode_part = (
-                " | Preferensi: ingin didengarkan dulu"
-                if th.user_preference_mode == "listening_only"
-                else ""
-            )
-            lines.append(
-                f"- Topik ({status_tag}): {th.title} — {th.last_known_context}{explained_part}{mode_part}"
+            lines.extend(
+                build_structured_narrative_context(
+                    episodes=episodes,
+                    threads=threads,
+                    people=matched_people,
+                )
             )
 
         # 4. Sensitive address injection ONLY when user directly asks about their saved address
@@ -688,8 +720,13 @@ class MemoryRetriever:
         base_budget = max(
             48, int(max_context_tokens if max_context_tokens is not None else self._max_context_tokens)
         )
-        # Give longitudinal continuity enough breathing room without exceeding prompt limits
-        effective_budget = max(base_budget, 320) if long_lines else base_budget
+        # Give structured person + narrative continuity enough breathing room without exceeding prompt limits
+        if resolved_people and (retrieved_episodes or retrieved_threads):
+            effective_budget = max(base_budget, 500)
+        elif long_lines:
+            effective_budget = max(base_budget, 440)
+        else:
+            effective_budget = base_budget
 
         context_block, est_tokens, included = self.build_context_block(
             ranked,
@@ -731,6 +768,11 @@ class MemoryRetriever:
                 logger.warning("Failed to record memory access metadata: %s", exc)
 
         used_fts5 = bool(getattr(self._backend, "last_used_fts5", False))
+        focused_single = (
+            resolved_people[0]
+            if len(resolved_people) == 1 and not ambiguous_entity
+            else None
+        )
         return RetrievalResult(
             memories=included,
             detected_categories=tuple(categories),
@@ -744,4 +786,5 @@ class MemoryRetriever:
             ambiguous_candidates=ambiguous_candidates,
             clarification_hint=clarification_hint,
             sensitive_used=sensitive_used,
+            focused_single_person=focused_single,
         )

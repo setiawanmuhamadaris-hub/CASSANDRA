@@ -117,9 +117,9 @@ QTabBar::tab {
     border-bottom: none;
     border-top-left-radius: 8px;
     border-top-right-radius: 8px;
-    padding: 6px 11px;
-    margin-right: 3px;
-    font-size: 11.5px;
+    padding: 6px 9px;
+    margin-right: 2px;
+    font-size: 11px;
     font-weight: 500;
 }
 QTabBar::tab:selected {
@@ -288,6 +288,10 @@ class PersonEditDialog(QDialog):
         self._name_edit = QLineEdit(person.canonical_name, self)
         form.addRow("Nama Utama:", self._name_edit)
 
+        self._pref_ref_edit = QLineEdit(person.preferred_reference or "", self)
+        self._pref_ref_edit.setPlaceholderText("Panggilan utama yang dipakai CASSANDRA (opsional)")
+        form.addRow("Panggilan Pilihan:", self._pref_ref_edit)
+
         self._aliases_edit = QLineEdit(", ".join(person.aliases), self)
         self._aliases_edit.setPlaceholderText("Pisahkan dengan koma, misal: Din, Nana")
         form.addRow("Panggilan / Alias:", self._aliases_edit)
@@ -327,6 +331,11 @@ class PersonEditDialog(QDialog):
         return self._name_edit.text().strip()
 
     @property
+    def edited_preferred_reference(self) -> Optional[str]:
+        val = self._pref_ref_edit.text().strip()
+        return val if val else None
+
+    @property
     def edited_aliases(self) -> list[str]:
         return [x.strip() for x in self._aliases_edit.text().split(",") if x.strip()]
 
@@ -360,12 +369,14 @@ class MemoryManagementDialog(QDialog):
         self._displayed_people: list[PersonRecord] = []
         self._displayed_episodes: list[EpisodeRecord] = []
         self._displayed_threads: list[ThreadRecord] = []
+        self._displayed_rules: list[Any] = []
         self._displayed_prefs: list[MemoryItem] = []
         self._displayed_sensitive: list[SensitiveRecordMeta] = []
         self._revealed_sensitive_ids: dict[str, str] = {}
 
         self.setWindowTitle("CASSANDRA — Memori Pribadi Lokal")
-        self.resize(900, 680)
+        self.setMinimumWidth(960)
+        self.resize(1020, 720)
         self.setStyleSheet(_MEMORY_QSS)
 
         self._build_ui()
@@ -427,14 +438,16 @@ class MemoryManagementDialog(QDialog):
         controls_layout.addLayout(row2)
         root.addWidget(controls_card)
 
-        # Six organized memory category tabs
+        # Seven organized memory category tabs (M5.2 + M5.3.4 + M5.3.5)
         self._tabs = QTabWidget(self)
-        self._tabs.addTab(self._build_profile_tab(), "1. Profil Saya")
-        self._tabs.addTab(self._build_people_tab(), "2. Orang yang Kusebut")
+        self._tabs.setUsesScrollButtons(False)
+        self._tabs.addTab(self._build_profile_tab(), "1. Profil")
+        self._tabs.addTab(self._build_people_tab(), "2. Orang")
         self._tabs.addTab(self._build_episodes_tab(), "3. Cerita Penting")
         self._tabs.addTab(self._build_threads_tab(), "4. Topik Berjalan")
-        self._tabs.addTab(self._build_preferences_tab(), "5. Preferensi Pribadi")
-        self._tabs.addTab(self._build_sensitive_tab(), "6. Informasi Sensitif")
+        self._tabs.addTab(self._build_preferences_tab(), "5. Preferensi")
+        self._tabs.addTab(self._build_sensitive_tab(), "6. Info Sensitif")
+        self._tabs.addTab(self._build_rules_tab(), "7. Aturan Interaksi")
         root.addWidget(self._tabs, 1)
 
         # Global bottom action bar
@@ -569,9 +582,17 @@ class MemoryManagementDialog(QDialog):
         hint.setObjectName("mutedHint")
         layout.addWidget(hint)
 
-        self._people_table = QTableWidget(0, 6, page)
+        self._people_table = QTableWidget(0, 7, page)
         self._people_table.setHorizontalHeaderLabels(
-            ["Nama", "Panggilan / Alias", "Hubungan", "Status", "Pembeda", "Terakhir Disebut"]
+            [
+                "Nama Utama",
+                "Panggilan Pilihan",
+                "Alias",
+                "Hubungan",
+                "Status",
+                "Cerita Terkait",
+                "Terakhir Disebut",
+            ]
         )
         self._people_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._people_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -580,29 +601,43 @@ class MemoryManagementDialog(QDialog):
         hdr = self._people_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self._people_table.itemSelectionChanged.connect(self._on_person_selected)
         layout.addWidget(self._people_table, 1)
 
         self._people_inspector = QPlainTextEdit(page)
         self._people_inspector.setReadOnly(True)
-        self._people_inspector.setMaximumHeight(82)
+        self._people_inspector.setMaximumHeight(104)
         self._people_inspector.setPlaceholderText(
-            "Pilih orang di tabel untuk melihat riwayat perubahan hubungan dan catatan konteksnya."
+            "Pilih orang di tabel untuk melihat panggilan pilihan, alias, tanggal pertama/terakhir disebut, riwayat hubungan, dan cerita terkait."
         )
         layout.addWidget(self._people_inspector)
 
         btn_row = QHBoxLayout()
-        self._edit_person_btn = QPushButton("Edit Hubungan / Info", page)
+        self._add_alias_btn = QPushButton("Tambah Alias", page)
+        self._add_alias_btn.setObjectName("primaryButton")
+        self._add_alias_btn.clicked.connect(self._add_alias_to_selected_person)
+        btn_row.addWidget(self._add_alias_btn)
+
+        self._set_pref_ref_btn = QPushButton("Ubah Panggilan", page)
+        self._set_pref_ref_btn.clicked.connect(self._change_preferred_ref_selected_person)
+        btn_row.addWidget(self._set_pref_ref_btn)
+
+        self._edit_person_btn = QPushButton("Edit Info / Hubungan", page)
         self._edit_person_btn.clicked.connect(self._edit_selected_person)
         btn_row.addWidget(self._edit_person_btn)
 
         self._merge_person_btn = QPushButton("Gabungkan Duplikat", page)
         self._merge_person_btn.clicked.connect(self._merge_selected_person)
         btn_row.addWidget(self._merge_person_btn)
+
+        self._unmerge_person_btn = QPushButton("Pisahkan Gabungan", page)
+        self._unmerge_person_btn.clicked.connect(self._unmerge_person_dialog)
+        btn_row.addWidget(self._unmerge_person_btn)
 
         self._archive_person_btn = QPushButton("Arsipkan", page)
         self._archive_person_btn.clicked.connect(self._archive_selected_person)
@@ -669,9 +704,9 @@ class MemoryManagementDialog(QDialog):
 
         self._episodes_inspector = QPlainTextEdit(page)
         self._episodes_inspector.setReadOnly(True)
-        self._episodes_inspector.setMaximumHeight(74)
+        self._episodes_inspector.setMaximumHeight(130)
         self._episodes_inspector.setPlaceholderText(
-            "Pilih cerita untuk melihat detail perasaan saat kejadian, asal penyimpanan, dan konteks yang belum selesai."
+            "Pilih cerita untuk melihat fakta utama, kronologi, perkembangan terbaru, konteks belum selesai, dan riwayat revisi."
         )
         layout.addWidget(self._episodes_inspector)
 
@@ -979,12 +1014,17 @@ class MemoryManagementDialog(QDialog):
             rel_lbl = RELATIONSHIP_DISPLAY_ID.get(
                 person.relationship_to_user, person.relationship_to_user
             )
+            linked_eps = store.list_episodes(
+                status="non_deleted", person_id=person.person_id, limit=20
+            )
+            pref_disp = person.preferred_reference or person.canonical_name
             self._people_table.setItem(row_idx, 0, QTableWidgetItem(person.canonical_name))
-            self._people_table.setItem(row_idx, 1, QTableWidgetItem(", ".join(person.aliases) or "-"))
-            self._people_table.setItem(row_idx, 2, QTableWidgetItem(rel_lbl))
-            self._people_table.setItem(row_idx, 3, QTableWidgetItem(person.relationship_status))
-            self._people_table.setItem(row_idx, 4, QTableWidgetItem(person.disambiguator or "-"))
-            self._people_table.setItem(row_idx, 5, QTableWidgetItem(person.last_mentioned_at[:19]))
+            self._people_table.setItem(row_idx, 1, QTableWidgetItem(pref_disp))
+            self._people_table.setItem(row_idx, 2, QTableWidgetItem(", ".join(person.aliases) or "-"))
+            self._people_table.setItem(row_idx, 3, QTableWidgetItem(rel_lbl))
+            self._people_table.setItem(row_idx, 4, QTableWidgetItem(person.relationship_status))
+            self._people_table.setItem(row_idx, 5, QTableWidgetItem(f"{len(linked_eps)} cerita"))
+            self._people_table.setItem(row_idx, 6, QTableWidgetItem(person.last_mentioned_at[:19]))
         self._people_inspector.clear()
 
         # Tab 4: Ongoing Threads (load first so Tab 3 can display linked thread titles)
@@ -1062,6 +1102,41 @@ class MemoryManagementDialog(QDialog):
         self._revealed_sensitive_ids.clear()
         self._displayed_sensitive = store.list_sensitive_records(include_deleted=False)
         self._render_sensitive_table()
+
+        # Tab 7: Persistent Interaction Rules (M5.3.4 + M5.3.5)
+        rule_engine = self._manager.interaction_rule_engine
+        diag = rule_engine.get_diagnostics()
+        rule_q = self._rules_search.text().strip() or None
+        rule_status_filter = str(self._rules_status_filter.currentData() or "all")
+        all_rules = self._manager.interaction_rules.list_rules(search_query=rule_q)
+        if rule_status_filter == "active":
+            self._displayed_rules = [r for r in all_rules if r.enabled]
+        elif rule_status_filter == "disabled":
+            self._displayed_rules = [r for r in all_rules if not r.enabled]
+        else:
+            self._displayed_rules = all_rules
+
+        err_count = len(diag.get("persistence_errors", []))
+        last_ref = (diag.get("last_successful_refresh") or "-")[:19]
+        self._rules_diag_label.setText(
+            f"Aturan Aktif: {diag['total_active_rules']} · Nonaktif: {diag['total_disabled_rules']} · "
+            f"Refresh: {last_ref} · Error: {err_count} · DB: {diag['resolved_db_path']}"
+        )
+        self._rules_table.setRowCount(len(self._displayed_rules))
+        for row_idx, rule in enumerate(self._displayed_rules):
+            status_lbl = "Aktif" if rule.enabled else "Nonaktif"
+            self._rules_table.setItem(row_idx, 0, QTableWidgetItem(rule.rule_type))
+            self._rules_table.setItem(row_idx, 1, QTableWidgetItem(rule.trigger_text))
+            self._rules_table.setItem(row_idx, 2, QTableWidgetItem(rule.response_text))
+            self._rules_table.setItem(row_idx, 3, QTableWidgetItem(status_lbl))
+            self._rules_table.setItem(row_idx, 4, QTableWidgetItem(rule.created_at[:19]))
+            self._rules_table.setItem(
+                row_idx, 5, QTableWidgetItem((rule.last_triggered_at or "-")[:19])
+            )
+            self._rules_table.setItem(row_idx, 6, QTableWidgetItem(str(rule.trigger_count)))
+            self._rules_table.setItem(row_idx, 7, QTableWidgetItem(rule.persistence_status))
+        self._rules_inspector.clear()
+        self._update_rule_action_buttons()
 
     def _render_sensitive_table(self) -> None:
         self._sensitive_table.setRowCount(len(self._displayed_sensitive))
@@ -1174,10 +1249,23 @@ class MemoryManagementDialog(QDialog):
         if person is None:
             self._people_inspector.clear()
             return
+        store = self._manager.longitudinal
+        linked_eps = store.list_episodes(status="non_deleted", person_id=person.person_id, limit=5)
+        merged_children = store.list_merged_people(primary_id=person.person_id)
         lines = [
-            f"ID: {person.person_id} | Pertama disebut: {person.first_mentioned_at[:19]} | Terakhir: {person.last_mentioned_at[:19]}",
+            f"ID: {person.person_id} | Nama Utama: {person.canonical_name} | Panggilan Pilihan: {person.effective_reference}",
+            f"Alias: {', '.join(person.aliases) if person.aliases else '-'} | Pembeda: {person.disambiguator or '-'}",
+            f"Pertama disebut: {person.first_mentioned_at[:19]} | Terakhir disebut: {person.last_mentioned_at[:19]}",
             f"Konteks: {'; '.join(person.relevant_context) if person.relevant_context else '-'}",
         ]
+        if linked_eps:
+            lines.append(f"Cerita terkait ({len(linked_eps)}):")
+            for ep in linked_eps[:3]:
+                lines.append(f"  - [{ep.occurred_date}] {ep.topic}: {ep.summary[:90]}")
+        if merged_children:
+            lines.append(
+                f"Catatan tergabung ({len(merged_children)}): {', '.join(m.canonical_name for m in merged_children)}"
+            )
         if person.relationship_history:
             lines.append("Riwayat perubahan hubungan:")
             for h in person.relationship_history[-3:]:
@@ -1185,6 +1273,53 @@ class MemoryManagementDialog(QDialog):
                     f"  - [{str(h.get('changed_at', ''))[:19]}] {h.get('from_relationship')} -> {h.get('to_relationship')} ({h.get('note', '')})"
                 )
         self._people_inspector.setPlainText("\n".join(lines))
+
+    def _add_alias_to_selected_person(self) -> None:
+        person = self._selected_person()
+        if person is None:
+            return
+        alias, ok = QInputDialog.getText(
+            self,
+            "Tambah Alias",
+            f"Masukkan nama panggilan / alias baru untuk '{person.canonical_name}':",
+        )
+        if not ok or not alias.strip():
+            return
+        try:
+            self._manager.longitudinal.add_person_alias(
+                person.person_id,
+                alias.strip(),
+                set_as_preferred=False,
+                source="user_manual_ui",
+            )
+            self.refresh_memories()
+            self._set_feedback(f"Alias '{alias.strip()}' ditambahkan untuk '{person.canonical_name}'.")
+        except MemoryPolicyRejectedError as exc:
+            QMessageBox.warning(self, "Alias Ditolak", str(exc))
+
+    def _change_preferred_ref_selected_person(self) -> None:
+        person = self._selected_person()
+        if person is None:
+            return
+        new_pref, ok = QInputDialog.getText(
+            self,
+            "Ubah Panggilan Pilihan",
+            f"Nama panggilan pilihan untuk '{person.canonical_name}' (kosongkan untuk kembali ke nama utama):",
+            text=person.preferred_reference or person.canonical_name,
+        )
+        if not ok:
+            return
+        try:
+            clean = new_pref.strip() or None
+            self._manager.longitudinal.set_preferred_reference(
+                person.person_id, clean, source="user_manual_ui"
+            )
+            self.refresh_memories()
+            self._set_feedback(
+                f"Panggilan pilihan untuk '{person.canonical_name}' diubah ke '{clean or person.canonical_name}'."
+            )
+        except MemoryPolicyRejectedError as exc:
+            QMessageBox.warning(self, "Pembaruan Ditolak", str(exc))
 
     def _edit_selected_person(self) -> None:
         person = self._selected_person()
@@ -1197,6 +1332,8 @@ class MemoryManagementDialog(QDialog):
             self._manager.longitudinal.update_person(
                 person.person_id,
                 canonical_name=dlg.edited_name,
+                preferred_reference=dlg.edited_preferred_reference,
+                clear_preferred_reference=(dlg.edited_preferred_reference is None),
                 aliases=dlg.edited_aliases,
                 relationship_to_user=dlg.edited_relationship,
                 relationship_status=dlg.edited_relationship_status,
@@ -1234,6 +1371,37 @@ class MemoryManagementDialog(QDialog):
         self.refresh_memories()
         self._set_feedback(f"'{duplicate.canonical_name}' berhasil digabungkan ke '{primary.canonical_name}'.")
 
+    def _unmerge_person_dialog(self) -> None:
+        selected = self._selected_person()
+        store = self._manager.longitudinal
+        merged = (
+            store.list_merged_people(primary_id=selected.person_id)
+            if selected is not None
+            else []
+        )
+        if not merged:
+            merged = store.list_merged_people()
+        if not merged:
+            QMessageBox.information(
+                self, "Pisahkan Gabungan", "Tidak ada catatan orang tergabung yang dapat dipisahkan."
+            )
+            return
+        labels = [f"{m.canonical_name} (ID: {m.person_id[:8]})" for m in merged]
+        choice, ok = QInputDialog.getItem(
+            self,
+            "Pisahkan Gabungan Orang",
+            "Pilih catatan yang ingin dipisahkan kembali menjadi orang tersendiri:",
+            labels,
+            0,
+            False,
+        )
+        if not ok or not choice:
+            return
+        target = merged[labels.index(choice)]
+        restored, _primary = store.unmerge_person(target.person_id)
+        self.refresh_memories()
+        self._set_feedback(f"Catatan '{restored.canonical_name}' berhasil dipisahkan kembali menjadi aktif.")
+
     def _archive_selected_person(self) -> None:
         person = self._selected_person()
         if person is None:
@@ -1248,7 +1416,9 @@ class MemoryManagementDialog(QDialog):
             return
         self._manager.longitudinal.delete_person(person.person_id)
         self.refresh_memories()
-        self._set_feedback(f"Catatan '{person.canonical_name}' dihapus.")
+        self._set_feedback(
+            f"Catatan '{person.canonical_name}' dihapus (cerita episodik terkait tetap dipertahankan)."
+        )
 
     # ------------------------------------------------------------------
     # Tab 3 Actions: Important Stories (Episodes)
@@ -1268,10 +1438,33 @@ class MemoryManagementDialog(QDialog):
         if ep is None:
             self._episodes_inspector.clear()
             return
+        store = self._manager.longitudinal
+        thread_map = {th.thread_id: th.title for th in self._displayed_threads}
+        linked_title = thread_map.get(ep.linked_thread_id or "", "-")
+        facts_str = "; ".join(ep.key_facts) if ep.key_facts else "-"
+        chrono_str = (
+            " -> ".join(f"[{c.get('date', '')}] {c.get('event', '')}" for c in ep.chronology)
+            if ep.chronology
+            else "-"
+        )
+        revisions = store.list_episode_revisions(ep.episode_id, limit=5)
+        rev_str = (
+            " | ".join(
+                f"v{r.version_number} ({r.change_type}, {r.created_at[:10]})"
+                for r in revisions
+            )
+            if revisions
+            else "-"
+        )
         lines = [
-            f"ID: {ep.episode_id} | Tanggal: {ep.occurred_date} | Status: {ep.status} | Sumber: {ep.source_request_id or '-'}",
-            f"Perasaan yang disebut pengguna (khusus kejadian ini): {ep.user_stated_feelings or '-'}",
-            f"Konteks belum selesai: {ep.unresolved_context or '-'}",
+            f"ID: {ep.episode_id} | Tanggal: {ep.occurred_date} | Status: {ep.status} ({ep.resolution_state}) | Sumber: {ep.extraction_provenance}",
+            f"Thread Terkait: {linked_title} | Orang Terkait: {', '.join(ep.people_names) or '-'}",
+            f"Fakta Utama: {facts_str}",
+            f"Kronologi: {chrono_str}",
+            f"Perspektif / Perasaan: {ep.user_perspective or '-'} | Perasaan: {ep.user_stated_feelings or '-'}",
+            f"Perkembangan Terbaru: {ep.latest_development or '-'}",
+            f"Konteks Belum Selesai: {ep.unresolved_context or '-'}",
+            f"Riwayat Revisi: {rev_str}",
         ]
         self._episodes_inspector.setPlainText("\n".join(lines))
 
@@ -1504,3 +1697,212 @@ class MemoryManagementDialog(QDialog):
         written = self._manager.export_memories_local(out_path)
         self._set_feedback(f"Diekspor lokal ke: {written}")
         return written
+
+    # ------------------------------------------------------------------
+    # Tab 7: Persistent Interaction Rules (M5.3.4 + M5.3.5)
+    # ------------------------------------------------------------------
+
+    def _build_rules_tab(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        self._rules_diag_label = QLabel("InteractionRuleEngine: Memuat...", page)
+        self._rules_diag_label.setObjectName("mutedHint")
+        self._rules_diag_label.setWordWrap(True)
+        layout.addWidget(self._rules_diag_label)
+
+        search_row = QHBoxLayout()
+        self._rules_search = QLineEdit(page)
+        self._rules_search.setPlaceholderText("Cari berdasarkan trigger, respons, atau tipe aturan...")
+        self._rules_search.textChanged.connect(lambda _t: self.refresh_memories())
+        search_row.addWidget(self._rules_search, 1)
+
+        self._rules_status_filter = QComboBox(page)
+        self._rules_status_filter.addItem("Semua Status", "all")
+        self._rules_status_filter.addItem("Aktif Saja", "active")
+        self._rules_status_filter.addItem("Nonaktif Saja", "disabled")
+        self._rules_status_filter.currentIndexChanged.connect(lambda _i: self.refresh_memories())
+        search_row.addWidget(self._rules_status_filter)
+        layout.addLayout(search_row)
+
+        self._rules_table = QTableWidget(0, 8, page)
+        self._rules_table.setHorizontalHeaderLabels(
+            [
+                "Tipe",
+                "Trigger",
+                "Respons / Perilaku",
+                "Status",
+                "Dibuat",
+                "Terakhir Aktif",
+                "Jumlah Aktif",
+                "Persistensi",
+            ]
+        )
+        self._rules_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._rules_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self._rules_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._rules_table.verticalHeader().setVisible(False)
+        self._rules_table.itemSelectionChanged.connect(self._on_rule_selected)
+        rhdr = self._rules_table.horizontalHeader()
+        rhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        rhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        rhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        rhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        rhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        rhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        rhdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        rhdr.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self._rules_table, 1)
+
+        self._rules_inspector = QPlainTextEdit(page)
+        self._rules_inspector.setReadOnly(True)
+        self._rules_inspector.setMaximumHeight(92)
+        self._rules_inspector.setPlaceholderText(
+            "Pilih salah satu aturan interaksi untuk melihat detail lengkap, sumber, dan status persistensi..."
+        )
+        layout.addWidget(self._rules_inspector)
+
+        btn_row = QHBoxLayout()
+        self._add_rule_btn = QPushButton("Tambah Aturan", page)
+        self._add_rule_btn.setObjectName("primaryButton")
+        self._add_rule_btn.clicked.connect(self._add_interaction_rule)
+        btn_row.addWidget(self._add_rule_btn)
+
+        self._edit_rule_btn = QPushButton("Edit", page)
+        self._edit_rule_btn.clicked.connect(self._edit_selected_rule)
+        btn_row.addWidget(self._edit_rule_btn)
+
+        self._enable_rule_btn = QPushButton("Aktifkan", page)
+        self._enable_rule_btn.clicked.connect(self._enable_selected_rule)
+        btn_row.addWidget(self._enable_rule_btn)
+
+        self._disable_rule_btn = QPushButton("Nonaktifkan", page)
+        self._disable_rule_btn.clicked.connect(self._disable_selected_rule)
+        btn_row.addWidget(self._disable_rule_btn)
+
+        self._delete_rule_btn = QPushButton("Hapus", page)
+        self._delete_rule_btn.setObjectName("dangerButton")
+        self._delete_rule_btn.clicked.connect(self._delete_selected_rule)
+        btn_row.addWidget(self._delete_rule_btn)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+        return page
+
+    def _selected_rule(self) -> Optional[Any]:
+        rows = (
+            self._rules_table.selectionModel().selectedRows()
+            if self._rules_table.selectionModel()
+            else []
+        )
+        if not rows:
+            return None
+        idx = rows[0].row()
+        if 0 <= idx < len(self._displayed_rules):
+            return self._displayed_rules[idx]
+        return None
+
+    def _update_rule_action_buttons(self) -> None:
+        rule = self._selected_rule()
+        has_sel = rule is not None
+        self._edit_rule_btn.setEnabled(has_sel)
+        self._delete_rule_btn.setEnabled(has_sel)
+        self._enable_rule_btn.setEnabled(has_sel and not rule.enabled)
+        self._disable_rule_btn.setEnabled(has_sel and rule.enabled)
+
+    def _on_rule_selected(self) -> None:
+        self._update_rule_action_buttons()
+        rule = self._selected_rule()
+        if rule is None:
+            self._rules_inspector.clear()
+            return
+        lines = [
+            f"ID: {rule.rule_id} | Tipe: {rule.rule_type} | Aksi: {rule.action_type} | Status: {'Aktif' if rule.enabled else 'Nonaktif'} | Persistensi: {rule.persistence_status}",
+            f"Trigger: {rule.trigger_text} (normalisasi: {rule.normalized_trigger} | mode: {rule.match_mode})",
+            f"Respons: {rule.response_text}",
+            f"Sumber: {rule.source_provenance} | Dibuat: {rule.created_at[:19]} | Diperbarui: {rule.updated_at[:19]} | Terakhir aktif: {(rule.last_triggered_at or '-')[:19]} ({rule.trigger_count}x)",
+        ]
+        self._rules_inspector.setPlainText("\n".join(lines))
+
+    def _add_interaction_rule(self) -> None:
+        trig, ok1 = QInputDialog.getText(
+            self, "Tambah Aturan Interaksi", "Frasa pemicu (trigger):"
+        )
+        if not ok1 or not trig.strip():
+            return
+        resp, ok2 = QInputDialog.getText(
+            self, "Tambah Aturan Interaksi", "Respons persis yang diinginkan:"
+        )
+        if not ok2 or not resp.strip():
+            return
+        try:
+            self._manager.interaction_rules.save_rule(
+                trigger_text=trig.strip(),
+                response_text=resp.strip(),
+                source_provenance="manual_ui",
+            )
+            self._manager.interaction_rule_engine.ensure_consistent()
+            self.refresh_memories()
+            self._set_feedback("Aturan interaksi berhasil ditambahkan dan dimuat ke runtime.")
+        except MemoryPolicyRejectedError as exc:
+            QMessageBox.warning(self, "Aturan Ditolak", str(exc))
+
+    def _edit_selected_rule(self) -> None:
+        rule = self._selected_rule()
+        if rule is None:
+            return
+        new_resp, ok = QInputDialog.getText(
+            self,
+            "Edit Respons Aturan",
+            f"Respons baru untuk trigger '{rule.trigger_text}':",
+            text=rule.response_text,
+        )
+        if not ok or not new_resp.strip():
+            return
+        try:
+            self._manager.interaction_rules.update_rule(
+                rule.rule_id, response_text=new_resp.strip()
+            )
+            self._manager.interaction_rule_engine.ensure_consistent()
+            self.refresh_memories()
+            self._set_feedback("Aturan interaksi berhasil diperbarui.")
+        except MemoryPolicyRejectedError as exc:
+            QMessageBox.warning(self, "Pembaruan Ditolak", str(exc))
+
+    def _enable_selected_rule(self) -> None:
+        rule = self._selected_rule()
+        if rule is None:
+            return
+        self._manager.interaction_rules.set_rule_enabled(rule.rule_id, True)
+        self._manager.interaction_rule_engine.ensure_consistent()
+        self.refresh_memories()
+        self._set_feedback(f"Aturan '{rule.trigger_text}' diaktifkan.")
+
+    def _disable_selected_rule(self) -> None:
+        rule = self._selected_rule()
+        if rule is None:
+            return
+        self._manager.interaction_rules.set_rule_enabled(rule.rule_id, False)
+        self._manager.interaction_rule_engine.ensure_consistent()
+        self.refresh_memories()
+        self._set_feedback(f"Aturan '{rule.trigger_text}' dinonaktifkan.")
+
+    def _toggle_selected_rule(self) -> None:
+        rule = self._selected_rule()
+        if rule is None:
+            return
+        if rule.enabled:
+            self._disable_selected_rule()
+        else:
+            self._enable_selected_rule()
+
+    def _delete_selected_rule(self) -> None:
+        rule = self._selected_rule()
+        if rule is None:
+            return
+        deleted = self._manager.interaction_rules.delete_rule(rule.rule_id)
+        self._manager.interaction_rule_engine.ensure_consistent()
+        self.refresh_memories()
+        if deleted:
+            self._set_feedback(f"Aturan '{rule.trigger_text}' telah dihapus permanen dari SQLite & runtime.")

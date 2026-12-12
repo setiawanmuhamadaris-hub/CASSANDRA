@@ -1,6 +1,6 @@
 """Non-blocking 8-stage startup & model preloading pipeline for CASSANDRA (M5.2).
 
-Prepares the local Qwen3.5-2B Q4_K_M runtime (llama.cpp CUDA), validates model
+Prepares the local Qwen3.5-4B Q4_K_M runtime (llama.cpp CUDA), validates model
 and server readiness, executes ONE silent warm-up inference, loads lightweight
 personal memory context, and generates ONE dynamic session-opening greeting
 BEFORE enabling interactive chat.
@@ -337,7 +337,7 @@ class StartupManager(QObject):
                     if not mod_path.is_file():
                         raise StartupStageError(
                             "model_validation_error",
-                            "File model Qwen3.5-2B GGUF tidak ditemukan. Pastikan model tersedia di models/gguf/qwen35-2b/.",
+                            "File model Qwen3.5-4B GGUF tidak ditemukan. Pastikan model tersedia di models/gguf/qwen35-4b/.",
                             f"Missing GGUF model: {mod_path}",
                         )
             stage_timings[StartupStage.MODEL_VALIDATION.value] = round(
@@ -369,7 +369,7 @@ class StartupManager(QObject):
                 if any(k in msg_low for k in ("oom", "vram", "cuda", "gguf", "arsitektur", "sha-256")):
                     raise StartupStageError(
                         "model_loading_error",
-                        f"Model Qwen3.5-2B gagal dimuat ke GPU/memori: {exc}",
+                        f"Model Qwen3.5-4B gagal dimuat ke GPU/memori: {exc}",
                         str(exc),
                     ) from exc
                 raise StartupStageError(
@@ -518,7 +518,7 @@ class StartupManager(QObject):
             total_ms = round((time.perf_counter() - t_start_all) * 1000.0, 2)
             result = StartupResult(
                 success=True,
-                model_id=str(getattr(self._engine, "active_model_id", "qwen35-2b-q4-k-m")),
+                model_id=str(getattr(self._engine, "active_model_id", "qwen35-4b-q4-k-m")),
                 runtime_backend=backend_name,
                 total_startup_ms=total_ms,
                 stage_timings_ms=stage_timings,

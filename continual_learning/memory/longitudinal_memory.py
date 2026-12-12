@@ -212,7 +212,7 @@ _RELATIONSHIP_QUERY_MAP: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
 )
 
 _PRONOUN_REF_RE = re.compile(
-    r"\b(dia|beliau|orang\s+itu|si\s+dia|doi|mereka|him|her|them)\b",
+    r"\b(dia|beliau|orang\s+itu|orang\s+yang\s+sama|orangnya|si\s+dia|doi|mereka|him|her|them)\b",
     re.IGNORECASE,
 )
 
@@ -259,6 +259,16 @@ def _safe_json_list(raw: Any) -> list[Any]:
         return parsed if isinstance(parsed, list) else []
     except (TypeError, ValueError, json.JSONDecodeError):
         return []
+
+
+def _safe_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
 
 
 _FTS_STOPWORDS: frozenset[str] = frozenset(
@@ -335,13 +345,39 @@ class PersonRecord:
     source_request_id: Optional[str]
     created_at: str
     updated_at: str
+    preferred_reference: Optional[str] = None
+    alias_provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def effective_reference(self) -> str:
+        """Return user's preferred nickname if configured, else canonical_name."""
+        pref = (self.preferred_reference or "").strip()
+        return pref if pref else self.canonical_name
+
+    @property
+    def all_names(self) -> tuple[str, ...]:
+        """Deduplicated tuple of canonical name, preferred reference, and all aliases."""
+        names: list[str] = []
+        seen: set[str] = set()
+        for nm in (self.canonical_name, self.preferred_reference, *self.aliases):
+            clean = (nm or "").strip()
+            if clean and _norm_key(clean) not in seen:
+                seen.add(_norm_key(clean))
+                names.append(clean)
+        return tuple(names)
 
     @property
     def display_label(self) -> str:
         rel = RELATIONSHIP_DISPLAY_ID.get(self.relationship_to_user, self.relationship_to_user)
+        pref_part = (
+            f" / {self.preferred_reference}"
+            if self.preferred_reference
+            and _norm_key(self.preferred_reference) != _norm_key(self.canonical_name)
+            else ""
+        )
         if self.disambiguator and self.disambiguator.strip().lower() not in rel.lower():
-            return f"{self.canonical_name} ({rel} — {self.disambiguator})"
-        return f"{self.canonical_name} ({rel})"
+            return f"{self.canonical_name}{pref_part} ({rel} — {self.disambiguator})"
+        return f"{self.canonical_name}{pref_part} ({rel})"
 
 
 @dataclass(frozen=True)
@@ -369,6 +405,31 @@ class EpisodeRecord:
     persistence_status: str = "committed"
     idempotency_key: Optional[str] = None
     resolution_state: str = "active"
+    background_context: Optional[str] = None
+    key_facts: tuple[str, ...] = ()
+    chronology: tuple[dict[str, str], ...] = ()
+    user_perspective: Optional[str] = None
+    user_concerns: Optional[str] = None
+    already_discussed: tuple[str, ...] = ()
+    latest_development: Optional[str] = None
+    uncertainty_notes: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class EpisodeRevision:
+    """Versioned audit record of an episodic memory creation, development, or user edit."""
+
+    revision_id: str
+    episode_id: str
+    version_number: int
+    change_type: str
+    previous_summary: Optional[str]
+    new_summary: str
+    previous_latest_development: Optional[str]
+    new_latest_development: Optional[str]
+    reason: Optional[str]
+    source_request_id: Optional[str]
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -416,6 +477,11 @@ class EntityResolutionResult:
     ambiguous_candidates: tuple[PersonRecord, ...] = ()
     resolution_method: str = "none"
     clarification_hint: Optional[str] = None
+    matched_via_pronoun: bool = False
+
+    @property
+    def is_single_entity(self) -> bool:
+        return len(self.matched_people) == 1 and not self.ambiguous
 
 
 class LongitudinalMemoryStore:
@@ -634,12 +700,23 @@ class LongitudinalMemoryStore:
 
     @staticmethod
     def _row_to_person(row: sqlite3.Row) -> PersonRecord:
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
         aliases = tuple(str(x) for x in _safe_json_list(row["aliases_json"]) if str(x).strip())
         history = tuple(
             x for x in _safe_json_list(row["relationship_history_json"]) if isinstance(x, dict)
         )
         context = tuple(
             str(x) for x in _safe_json_list(row["relevant_context_json"]) if str(x).strip()
+        )
+        pref_ref = (
+            str(row["preferred_reference"]).strip()
+            if "preferred_reference" in keys and row["preferred_reference"]
+            else None
+        )
+        alias_prov = (
+            _safe_json_dict(row["alias_provenance_json"])
+            if "alias_provenance_json" in keys
+            else {}
         )
         return PersonRecord(
             person_id=str(row["person_id"]),
@@ -658,6 +735,8 @@ class LongitudinalMemoryStore:
             source_request_id=row["source_request_id"],
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            preferred_reference=pref_ref,
+            alias_provenance=alias_prov,
         )
 
     def _sanitize_third_party_note(self, note: Optional[str]) -> Optional[str]:
@@ -675,6 +754,7 @@ class LongitudinalMemoryStore:
             part
             for part in (
                 person.canonical_name,
+                person.preferred_reference or "",
                 " ".join(person.aliases),
                 person.disambiguator or "",
             )
@@ -705,6 +785,8 @@ class LongitudinalMemoryStore:
         canonical_name: str,
         relationship_to_user: str = "acquaintance",
         aliases: Sequence[str] = (),
+        preferred_reference: Optional[str] = None,
+        alias_source: str = "explicit_user_statement",
         relationship_status: str = "active",
         context_note: Optional[str] = None,
         disambiguator: Optional[str] = None,
@@ -712,7 +794,7 @@ class LongitudinalMemoryStore:
         confidence: float = 0.85,
         now_utc: Optional[datetime] = None,
     ) -> tuple[PersonRecord, str]:
-        """Create or update a person record cleanly with transition & disambiguation support.
+        """Create or update a person record cleanly with transition, alias provenance & disambiguation.
 
         Returns ``(person_record, action)`` where ``action`` is ``'saved'``,
         ``'updated'``, or ``'transitioned'``.
@@ -733,8 +815,17 @@ class LongitudinalMemoryStore:
         rel_status = _clean_text(relationship_status or ("ended" if rel == "ex_partner" else "active"), 40).lower()
         clean_disamb = _clean_text(disambiguator, max_len=80) or None
         clean_note = self._sanitize_third_party_note(context_note)
-        clean_aliases = []
-        for a in aliases:
+        clean_pref_ref = _clean_text(preferred_reference, max_len=60) or None
+        if clean_pref_ref:
+            pv = self.policy.contains_sensitive_or_prohibited_content(clean_pref_ref)
+            if pv is not None:
+                raise MemoryPolicyRejectedError(pv[0], pv[1])
+
+        clean_aliases: list[str] = []
+        raw_alias_inputs = list(aliases)
+        if clean_pref_ref and _norm_key(clean_pref_ref) != _norm_key(clean_name):
+            raw_alias_inputs.append(clean_pref_ref)
+        for a in raw_alias_inputs:
             ca = _clean_text(a, max_len=60)
             if ca and _norm_key(ca) != _norm_key(clean_name) and _norm_key(ca) not in {_norm_key(x) for x in clean_aliases}:
                 clean_aliases.append(ca)
@@ -742,6 +833,8 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso(now_utc)
         norm_name = _norm_key(clean_name)
         norm_aliases = {_norm_key(a) for a in clean_aliases}
+        if clean_pref_ref:
+            norm_aliases.add(_norm_key(clean_pref_ref))
         conf = round(max(0.0, min(1.0, float(confidence))), 4)
 
         with self._mm._transaction() as conn:
@@ -752,7 +845,7 @@ class LongitudinalMemoryStore:
 
             matched: Optional[PersonRecord] = None
             for existing in active_people:
-                ex_names = {_norm_key(existing.canonical_name)} | {_norm_key(a) for a in existing.aliases}
+                ex_names = {_norm_key(n) for n in existing.all_names}
                 name_overlap = (norm_name in ex_names) or bool(norm_aliases & ex_names)
                 if not name_overlap:
                     continue
@@ -792,15 +885,24 @@ class LongitudinalMemoryStore:
             if matched is None:
                 person_id = str(uuid.uuid4())
                 ctx_list = [clean_note] if clean_note else []
+                alias_prov: dict[str, dict[str, Any]] = {
+                    a: {
+                        "source": alias_source,
+                        "source_request_id": source_request_id,
+                        "added_at": now_iso,
+                    }
+                    for a in clean_aliases
+                }
                 conn.execute(
                     """
                     INSERT INTO memory_people (
                         person_id, canonical_name, aliases_json, relationship_to_user,
                         relationship_status, relationship_history_json, relevant_context_json,
                         disambiguator, first_mentioned_at, last_mentioned_at, confidence,
-                        status, merged_into_person_id, source_request_id, created_at, updated_at
+                        status, merged_into_person_id, source_request_id, created_at, updated_at,
+                        preferred_reference, alias_provenance_json
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?)
                     """,
                     (
                         person_id,
@@ -817,6 +919,8 @@ class LongitudinalMemoryStore:
                         source_request_id,
                         now_iso,
                         now_iso,
+                        clean_pref_ref,
+                        json.dumps(alias_prov, ensure_ascii=False),
                     ),
                 )
                 row = conn.execute(
@@ -828,14 +932,25 @@ class LongitudinalMemoryStore:
 
             # Update existing matched person cleanly
             merged_aliases = list(matched.aliases)
+            merged_prov = dict(matched.alias_provenance)
             seen_alias_norms = {_norm_key(matched.canonical_name)} | {_norm_key(a) for a in merged_aliases}
             if _norm_key(clean_name) not in seen_alias_norms:
                 merged_aliases.append(clean_name)
                 seen_alias_norms.add(_norm_key(clean_name))
+                merged_prov[clean_name] = {
+                    "source": alias_source,
+                    "source_request_id": source_request_id,
+                    "added_at": now_iso,
+                }
             for a in clean_aliases:
                 if _norm_key(a) not in seen_alias_norms:
                     merged_aliases.append(a)
                     seen_alias_norms.add(_norm_key(a))
+                    merged_prov[a] = {
+                        "source": alias_source,
+                        "source_request_id": source_request_id,
+                        "added_at": now_iso,
+                    }
 
             merged_ctx = list(matched.relevant_context)
             if clean_note and _norm_key(clean_note) not in {_norm_key(c) for c in merged_ctx}:
@@ -866,11 +981,14 @@ class LongitudinalMemoryStore:
 
             new_disamb = matched.disambiguator or clean_disamb
             new_conf = max(matched.confidence, conf)
+            new_pref_ref = clean_pref_ref if clean_pref_ref is not None else matched.preferred_reference
 
             conn.execute(
                 """
                 UPDATE memory_people
                 SET aliases_json = ?,
+                    preferred_reference = ?,
+                    alias_provenance_json = ?,
                     relationship_to_user = ?,
                     relationship_status = ?,
                     relationship_history_json = ?,
@@ -884,6 +1002,8 @@ class LongitudinalMemoryStore:
                 """,
                 (
                     json.dumps(merged_aliases, ensure_ascii=False),
+                    new_pref_ref,
+                    json.dumps(merged_prov, ensure_ascii=False),
                     new_rel,
                     new_rel_status,
                     json.dumps(history_list, ensure_ascii=False),
@@ -950,10 +1070,14 @@ class LongitudinalMemoryStore:
         *,
         canonical_name: Optional[str] = None,
         aliases: Optional[Sequence[str]] = None,
+        preferred_reference: Optional[str] = None,
+        clear_preferred_reference: bool = False,
+        alias_source: str = "user_manual_edit",
         relationship_to_user: Optional[str] = None,
         relationship_status: Optional[str] = None,
         disambiguator: Optional[str] = None,
         relevant_context: Optional[Sequence[str]] = None,
+        source_request_id: Optional[str] = None,
         note: str = "user_manual_edit",
     ) -> PersonRecord:
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
@@ -977,7 +1101,19 @@ class LongitudinalMemoryStore:
                     raise MemoryPolicyRejectedError(v[0], v[1])
                 new_name = cleaned
 
+            new_pref_ref = existing.preferred_reference
+            if clear_preferred_reference:
+                new_pref_ref = None
+            elif preferred_reference is not None:
+                cleaned_pref = _clean_text(preferred_reference, max_len=60) or None
+                if cleaned_pref:
+                    vp = self.policy.contains_sensitive_or_prohibited_content(cleaned_pref)
+                    if vp is not None:
+                        raise MemoryPolicyRejectedError(vp[0], vp[1])
+                new_pref_ref = cleaned_pref
+
             new_aliases = list(existing.aliases)
+            new_prov = dict(existing.alias_provenance)
             if aliases is not None:
                 new_aliases = []
                 for a in aliases:
@@ -985,6 +1121,28 @@ class LongitudinalMemoryStore:
                     if ca and _norm_key(ca) != _norm_key(new_name):
                         if _norm_key(ca) not in {_norm_key(x) for x in new_aliases}:
                             new_aliases.append(ca)
+                            if ca not in new_prov:
+                                new_prov[ca] = {
+                                    "source": alias_source,
+                                    "source_request_id": source_request_id,
+                                    "added_at": now_iso,
+                                }
+                # Prune provenance entries for removed aliases
+                kept_norms = {_norm_key(x) for x in new_aliases}
+                new_prov = {k: v for k, v in new_prov.items() if _norm_key(k) in kept_norms}
+
+            # Ensure preferred_reference (if distinct from canonical_name) is also indexed in aliases
+            if (
+                new_pref_ref
+                and _norm_key(new_pref_ref) != _norm_key(new_name)
+                and _norm_key(new_pref_ref) not in {_norm_key(x) for x in new_aliases}
+            ):
+                new_aliases.append(new_pref_ref)
+                new_prov[new_pref_ref] = {
+                    "source": alias_source,
+                    "source_request_id": source_request_id,
+                    "added_at": now_iso,
+                }
 
             new_rel = existing.relationship_to_user
             new_rel_status = existing.relationship_status
@@ -1031,6 +1189,8 @@ class LongitudinalMemoryStore:
                 UPDATE memory_people
                 SET canonical_name = ?,
                     aliases_json = ?,
+                    preferred_reference = ?,
+                    alias_provenance_json = ?,
                     relationship_to_user = ?,
                     relationship_status = ?,
                     relationship_history_json = ?,
@@ -1042,6 +1202,8 @@ class LongitudinalMemoryStore:
                 (
                     new_name,
                     json.dumps(new_aliases, ensure_ascii=False),
+                    new_pref_ref,
+                    json.dumps(new_prov, ensure_ascii=False),
                     new_rel,
                     new_rel_status,
                     json.dumps(history_list, ensure_ascii=False),
@@ -1056,6 +1218,69 @@ class LongitudinalMemoryStore:
             )
             self._index_person_row(conn, updated)
             return updated
+
+    def add_person_alias(
+        self,
+        person_id: str,
+        alias: str,
+        *,
+        set_as_preferred: bool = False,
+        source: str = "explicit_user_alias",
+        source_request_id: Optional[str] = None,
+    ) -> PersonRecord:
+        """Attach an alias with provenance to a canonical person record."""
+        existing = self.get_person(person_id)
+        if existing is None:
+            raise KeyError(f"Person {person_id!r} not found.")
+        clean_alias = _clean_text(alias, max_len=60)
+        aliases = list(existing.aliases)
+        if clean_alias and _norm_key(clean_alias) != _norm_key(existing.canonical_name):
+            if _norm_key(clean_alias) not in {_norm_key(a) for a in aliases}:
+                aliases.append(clean_alias)
+        return self.update_person(
+            person_id,
+            aliases=aliases,
+            preferred_reference=clean_alias if (set_as_preferred and clean_alias) else None,
+            alias_source=source,
+            source_request_id=source_request_id,
+            note=f"add_alias:{source}",
+        )
+
+    def remove_person_alias(self, person_id: str, alias: str) -> PersonRecord:
+        """Remove an incorrectly linked alias (and clear preferred_reference if it matched)."""
+        existing = self.get_person(person_id)
+        if existing is None:
+            raise KeyError(f"Person {person_id!r} not found.")
+        target_norm = _norm_key(alias)
+        remaining = [a for a in existing.aliases if _norm_key(a) != target_norm]
+        clear_pref = bool(
+            existing.preferred_reference and _norm_key(existing.preferred_reference) == target_norm
+        )
+        return self.update_person(
+            person_id,
+            aliases=remaining,
+            clear_preferred_reference=clear_pref,
+            note="remove_alias",
+        )
+
+    def set_preferred_reference(
+        self,
+        person_id: str,
+        preferred_reference: Optional[str],
+        *,
+        source: str = "explicit_user_preference",
+        source_request_id: Optional[str] = None,
+    ) -> PersonRecord:
+        """Set or clear the user's preferred way to refer to this person."""
+        clean_pref = _clean_text(preferred_reference, max_len=60) or None
+        return self.update_person(
+            person_id,
+            preferred_reference=clean_pref,
+            clear_preferred_reference=(clean_pref is None),
+            alias_source=source,
+            source_request_id=source_request_id,
+            note="set_preferred_reference",
+        )
 
     def merge_people(self, primary_id: str, duplicate_id: str) -> PersonRecord:
         """Merge a duplicate person record cleanly into ``primary_id``."""
@@ -1075,13 +1300,25 @@ class LongitudinalMemoryStore:
             primary = self._row_to_person(p_row)
             duplicate = self._row_to_person(d_row)
 
-            # Merge aliases (including duplicate's canonical name if distinct)
+            # Merge aliases (including duplicate's canonical name if distinct) & preserve provenance
             merged_aliases = list(primary.aliases)
+            merged_prov = dict(primary.alias_provenance)
+            added_aliases: list[str] = []
             seen = {_norm_key(primary.canonical_name)} | {_norm_key(a) for a in merged_aliases}
             for cand in [duplicate.canonical_name, *duplicate.aliases]:
                 if cand and _norm_key(cand) not in seen:
                     merged_aliases.append(cand)
+                    added_aliases.append(cand)
                     seen.add(_norm_key(cand))
+                    merged_prov[cand] = duplicate.alias_provenance.get(
+                        cand,
+                        {
+                            "source": "merged_from_person",
+                            "source_person_id": duplicate_id,
+                            "added_at": now_iso,
+                        },
+                    )
+            new_pref_ref = primary.preferred_reference or duplicate.preferred_reference
 
             # Merge context & history
             merged_ctx = list(primary.relevant_context)
@@ -1101,6 +1338,8 @@ class LongitudinalMemoryStore:
                 """
                 UPDATE memory_people
                 SET aliases_json = ?,
+                    preferred_reference = ?,
+                    alias_provenance_json = ?,
                     relevant_context_json = ?,
                     relationship_history_json = ?,
                     disambiguator = ?,
@@ -1111,6 +1350,8 @@ class LongitudinalMemoryStore:
                 """,
                 (
                     json.dumps(merged_aliases, ensure_ascii=False),
+                    new_pref_ref,
+                    json.dumps(merged_prov, ensure_ascii=False),
                     json.dumps(merged_ctx, ensure_ascii=False),
                     json.dumps(merged_hist, ensure_ascii=False),
                     disamb,
@@ -1121,12 +1362,24 @@ class LongitudinalMemoryStore:
                 ),
             )
 
-            # Re-link episode-people rows safely without PK conflict
+            # Re-link episode-people rows safely without PK conflict, recording moved links for unmerge
             ep_links = conn.execute(
                 "SELECT episode_id, role_in_episode FROM memory_episode_people WHERE person_id = ?",
                 (duplicate_id,),
             ).fetchall()
+            moved_ep_links: list[dict[str, str]] = []
             for link in ep_links:
+                already_on_primary = conn.execute(
+                    "SELECT 1 FROM memory_episode_people WHERE episode_id = ? AND person_id = ?",
+                    (link["episode_id"], primary_id),
+                ).fetchone()
+                moved_ep_links.append(
+                    {
+                        "episode_id": str(link["episode_id"]),
+                        "role_in_episode": str(link["role_in_episode"]),
+                        "was_already_on_primary": bool(already_on_primary),
+                    }
+                )
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO memory_episode_people (episode_id, person_id, role_in_episode)
@@ -1138,9 +1391,11 @@ class LongitudinalMemoryStore:
 
             # Re-link ongoing/historical threads referencing duplicate_id
             thread_rows = conn.execute("SELECT thread_id, people_ids_json FROM memory_threads").fetchall()
+            moved_thread_ids: list[str] = []
             for tr in thread_rows:
                 pids = [str(x) for x in _safe_json_list(tr["people_ids_json"])]
                 if duplicate_id in pids:
+                    moved_thread_ids.append(str(tr["thread_id"]))
                     updated_pids = []
                     for pid in pids:
                         mapped = primary_id if pid == duplicate_id else pid
@@ -1151,14 +1406,26 @@ class LongitudinalMemoryStore:
                         (json.dumps(updated_pids, ensure_ascii=False), now_iso, tr["thread_id"]),
                     )
 
-            # Mark duplicate as merged and remove from FTS5
+            merge_snapshot = {
+                "primary_id": primary_id,
+                "added_aliases": added_aliases,
+                "previous_primary_preferred_reference": primary.preferred_reference,
+                "moved_episode_links": moved_ep_links,
+                "moved_thread_ids": moved_thread_ids,
+                "merged_at": now_iso,
+            }
+
+            # Mark duplicate as merged with reversible snapshot and remove from FTS5
             conn.execute(
                 """
                 UPDATE memory_people
-                SET status = 'merged', merged_into_person_id = ?, updated_at = ?
+                SET status = 'merged',
+                    merged_into_person_id = ?,
+                    merge_snapshot_json = ?,
+                    updated_at = ?
                 WHERE person_id = ?
                 """,
-                (primary_id, now_iso, duplicate_id),
+                (primary_id, json.dumps(merge_snapshot, ensure_ascii=False), now_iso, duplicate_id),
             )
             self._sync_fts(
                 conn,
@@ -1175,6 +1442,135 @@ class LongitudinalMemoryStore:
             self._index_person_row(conn, merged_person)
             return merged_person
 
+    def list_merged_people(self, primary_id: Optional[str] = None) -> list[PersonRecord]:
+        """List person records that were previously merged (eligible for unmerge)."""
+        with self._mm._transaction() as conn:
+            if primary_id:
+                rows = conn.execute(
+                    "SELECT * FROM memory_people WHERE status = 'merged' AND merged_into_person_id = ? ORDER BY updated_at DESC",
+                    (primary_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM memory_people WHERE status = 'merged' ORDER BY updated_at DESC"
+                ).fetchall()
+            return [self._row_to_person(r) for r in rows]
+
+    def unmerge_person(self, merged_person_id: str) -> tuple[PersonRecord, PersonRecord]:
+        """Reversibly unmerge an incorrectly linked duplicate person record back to active.
+
+        Returns ``(restored_person, updated_primary)``.
+        """
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            m_row = conn.execute(
+                "SELECT * FROM memory_people WHERE person_id = ?", (merged_person_id,)
+            ).fetchone()
+            if m_row is None:
+                raise KeyError(f"Person {merged_person_id!r} not found.")
+            if str(m_row["status"]) != "merged" or not m_row["merged_into_person_id"]:
+                raise ValueError(f"Person {merged_person_id!r} is not currently merged.")
+
+            primary_id = str(m_row["merged_into_person_id"])
+            p_row = conn.execute(
+                "SELECT * FROM memory_people WHERE person_id = ?", (primary_id,)
+            ).fetchone()
+            if p_row is None:
+                raise KeyError(f"Primary person {primary_id!r} not found.")
+
+            primary = self._row_to_person(p_row)
+            snapshot = _safe_json_dict(m_row["merge_snapshot_json"]) if "merge_snapshot_json" in set(m_row.keys()) else {}
+
+            added_aliases = {
+                _norm_key(str(a))
+                for a in snapshot.get("added_aliases", [])
+                if str(a).strip()
+            }
+            if not added_aliases:
+                # Fallback if merged prior to snapshot support
+                dup_obj = self._row_to_person(m_row)
+                added_aliases = {_norm_key(dup_obj.canonical_name)} | {_norm_key(a) for a in dup_obj.aliases}
+
+            remaining_aliases = [a for a in primary.aliases if _norm_key(a) not in added_aliases]
+            remaining_prov = {
+                k: v for k, v in primary.alias_provenance.items() if _norm_key(k) not in added_aliases
+            }
+            restored_pref = primary.preferred_reference
+            if restored_pref and _norm_key(restored_pref) in added_aliases:
+                restored_pref = snapshot.get("previous_primary_preferred_reference")
+
+            conn.execute(
+                """
+                UPDATE memory_people
+                SET aliases_json = ?,
+                    preferred_reference = ?,
+                    alias_provenance_json = ?,
+                    updated_at = ?
+                WHERE person_id = ?
+                """,
+                (
+                    json.dumps(remaining_aliases, ensure_ascii=False),
+                    restored_pref,
+                    json.dumps(remaining_prov, ensure_ascii=False),
+                    now_iso,
+                    primary_id,
+                ),
+            )
+
+            # Restore episode links that originated from the unmerged record
+            for link in snapshot.get("moved_episode_links", []):
+                ep_id = str(link.get("episode_id", ""))
+                role = str(link.get("role_in_episode", "involved"))
+                if not ep_id:
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_episode_people (episode_id, person_id, role_in_episode) VALUES (?, ?, ?)",
+                    (ep_id, merged_person_id, role),
+                )
+                if not link.get("was_already_on_primary", False):
+                    conn.execute(
+                        "DELETE FROM memory_episode_people WHERE episode_id = ? AND person_id = ?",
+                        (ep_id, primary_id),
+                    )
+
+            # Restore thread links that originated from the unmerged record
+            for th_id in snapshot.get("moved_thread_ids", []):
+                tr = conn.execute(
+                    "SELECT people_ids_json FROM memory_threads WHERE thread_id = ?",
+                    (th_id,),
+                ).fetchone()
+                if tr is None:
+                    continue
+                pids = [str(x) for x in _safe_json_list(tr["people_ids_json"])]
+                if merged_person_id not in pids:
+                    pids.append(merged_person_id)
+                conn.execute(
+                    "UPDATE memory_threads SET people_ids_json = ?, updated_at = ? WHERE thread_id = ?",
+                    (json.dumps(pids, ensure_ascii=False), now_iso, th_id),
+                )
+
+            # Reactivate the unmerged person
+            conn.execute(
+                """
+                UPDATE memory_people
+                SET status = 'active',
+                    merged_into_person_id = NULL,
+                    merge_snapshot_json = NULL,
+                    updated_at = ?
+                WHERE person_id = ?
+                """,
+                (now_iso, merged_person_id),
+            )
+            restored = self._row_to_person(
+                conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (merged_person_id,)).fetchone()
+            )
+            updated_primary = self._row_to_person(
+                conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (primary_id,)).fetchone()
+            )
+            self._index_person_row(conn, restored)
+            self._index_person_row(conn, updated_primary)
+            return restored, updated_primary
+
     def archive_person(self, person_id: str) -> bool:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
@@ -1188,6 +1584,7 @@ class LongitudinalMemoryStore:
             return False
 
     def delete_person(self, person_id: str) -> bool:
+        """Delete a person record while preserving linked episodic memories cleanly."""
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             cur = conn.execute(
@@ -1196,6 +1593,16 @@ class LongitudinalMemoryStore:
             )
             if cur.rowcount:
                 conn.execute("DELETE FROM memory_episode_people WHERE person_id = ?", (person_id,))
+                # Detach from ongoing/historical threads without deleting the threads themselves
+                thread_rows = conn.execute("SELECT thread_id, people_ids_json FROM memory_threads").fetchall()
+                for tr in thread_rows:
+                    pids = [str(x) for x in _safe_json_list(tr["people_ids_json"])]
+                    if person_id in pids:
+                        remaining_pids = [pid for pid in pids if pid != person_id]
+                        conn.execute(
+                            "UPDATE memory_threads SET people_ids_json = ?, updated_at = ? WHERE thread_id = ?",
+                            (json.dumps(remaining_pids, ensure_ascii=False), now_iso, tr["thread_id"]),
+                        )
                 self._sync_fts(conn, entity_id=person_id, entity_type="person", title="", body="", is_searchable=False)
                 return True
             return False
@@ -1222,11 +1629,10 @@ class LongitudinalMemoryStore:
         q_low = text.lower()
         q_tokens = set(_tokenize_fts(q_low))
 
-        # --- Pass 1: Direct canonical name or alias match in current query ---
+        # --- Pass 1: Direct canonical name, preferred_reference, or alias match in current query ---
         name_matches: list[PersonRecord] = []
         for person in people:
-            candidate_names = [person.canonical_name, *person.aliases]
-            for nm in candidate_names:
+            for nm in person.all_names:
                 nm_clean = nm.strip()
                 if len(nm_clean) < 2:
                     continue
@@ -1304,7 +1710,7 @@ class LongitudinalMemoryStore:
                 for turn in reversed(list(history)[-6:]):
                     turn_text = str(turn.get("content", "") or "")
                     for person in people:
-                        for nm in (person.canonical_name, *person.aliases):
+                        for nm in person.all_names:
                             if len(nm.strip()) >= 2 and re.search(
                                 rf"(?<!\w){re.escape(nm.strip())}(?!\w)", turn_text, re.IGNORECASE
                             ):
@@ -1317,6 +1723,7 @@ class LongitudinalMemoryStore:
                     return EntityResolutionResult(
                         matched_people=(hist_matches[0],),
                         resolution_method="pronoun_recent_history",
+                        matched_via_pronoun=True,
                     )
                 if len(hist_matches) > 1:
                     labels = " atau ".join(p.display_label for p in hist_matches[:3])
@@ -1360,12 +1767,14 @@ class LongitudinalMemoryStore:
                         return EntityResolutionResult(
                             matched_people=(linked[0],),
                             resolution_method="pronoun_thread_topic_match",
+                            matched_via_pronoun=True,
                         )
 
             if len(thread_people) == 1:
                 return EntityResolutionResult(
                     matched_people=(thread_people[0],),
                     resolution_method="pronoun_single_ongoing_thread",
+                    matched_via_pronoun=True,
                 )
             if len(thread_people) > 1:
                 labels = " atau ".join(p.display_label for p in thread_people[:3])
@@ -1384,6 +1793,7 @@ class LongitudinalMemoryStore:
                 return EntityResolutionResult(
                     matched_people=(people[0],),
                     resolution_method="pronoun_sole_active_person",
+                    matched_via_pronoun=True,
                 )
             if len(people) > 1:
                 labels = " atau ".join(p.display_label for p in people[:3])
@@ -1499,6 +1909,38 @@ class LongitudinalMemoryStore:
                 if "resolution_state" in keys and row["resolution_state"]
                 else str(row["status"])
             ),
+            background_context=(
+                row["background_context"] if "background_context" in keys else None
+            ),
+            key_facts=tuple(
+                str(x)
+                for x in _safe_json_list(row["key_facts_json"] if "key_facts_json" in keys else "[]")
+                if str(x).strip()
+            ),
+            chronology=tuple(
+                dict(x)
+                for x in _safe_json_list(row["chronology_json"] if "chronology_json" in keys else "[]")
+                if isinstance(x, dict)
+            ),
+            user_perspective=(
+                row["user_perspective"] if "user_perspective" in keys else None
+            ),
+            user_concerns=(
+                row["user_concerns"] if "user_concerns" in keys else None
+            ),
+            already_discussed=tuple(
+                str(x)
+                for x in _safe_json_list(
+                    row["already_discussed_json"] if "already_discussed_json" in keys else "[]"
+                )
+                if str(x).strip()
+            ),
+            latest_development=(
+                row["latest_development"] if "latest_development" in keys else None
+            ),
+            uncertainty_notes=(
+                row["uncertainty_notes"] if "uncertainty_notes" in keys else None
+            ),
         )
 
     def _index_episode_row(self, conn: sqlite3.Connection, ep: EpisodeRecord) -> None:
@@ -1507,7 +1949,12 @@ class LongitudinalMemoryStore:
             part
             for part in (
                 ep.summary,
+                ep.background_context or "",
+                " ".join(ep.key_facts),
+                ep.user_perspective or "",
+                ep.user_concerns or "",
                 ep.user_stated_feelings or "",
+                ep.latest_development or "",
                 ep.unresolved_context or "",
                 ep.occurred_date,
             )
@@ -1520,6 +1967,48 @@ class LongitudinalMemoryStore:
             title=title,
             body=body,
             is_searchable=(ep.status in ("active", "resolved")),
+        )
+
+    @staticmethod
+    def _insert_episode_revision(
+        conn: sqlite3.Connection,
+        *,
+        episode_id: str,
+        change_type: str,
+        previous_summary: Optional[str],
+        new_summary: str,
+        previous_latest_development: Optional[str] = None,
+        new_latest_development: Optional[str] = None,
+        reason: Optional[str] = None,
+        source_request_id: Optional[str] = None,
+        created_at: Optional[str] = None,
+    ) -> None:
+        v_row = conn.execute(
+            "SELECT COALESCE(MAX(version_number), 0) FROM memory_episode_revisions WHERE episode_id = ?",
+            (episode_id,),
+        ).fetchone()
+        next_ver = (int(v_row[0]) if v_row is not None else 0) + 1
+        conn.execute(
+            """
+            INSERT INTO memory_episode_revisions (
+                revision_id, episode_id, version_number, change_type,
+                previous_summary, new_summary, previous_latest_development,
+                new_latest_development, reason, source_request_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid.uuid4()),
+                episode_id,
+                next_ver,
+                (change_type or "updated")[:40],
+                previous_summary,
+                new_summary,
+                previous_latest_development,
+                new_latest_development,
+                _clean_text(reason, max_len=200) or None if reason else None,
+                source_request_id,
+                created_at or _utc_now_iso(),
+            ),
         )
 
     def record_episode(
@@ -1540,17 +2029,34 @@ class LongitudinalMemoryStore:
         linked_thread_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         resolution_state: Optional[str] = None,
+        background_context: Optional[str] = None,
+        key_facts: Sequence[str] = (),
+        chronology: Sequence[dict[str, str]] = (),
+        user_perspective: Optional[str] = None,
+        user_concerns: Optional[str] = None,
+        already_discussed: Sequence[str] = (),
+        latest_development: Optional[str] = None,
+        uncertainty_notes: Optional[str] = None,
         now_utc: Optional[datetime] = None,
     ) -> tuple[EpisodeRecord, str]:
         """Store a concise structured episode summary (episode-scoped, non-clinical)."""
         import hashlib
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
-        clean_summary = _clean_text(summary, max_len=360)
+        clean_summary = _clean_text(summary, max_len=480)
         if len(clean_summary) < 6:
             raise MemoryPolicyRejectedError("invalid_episode_summary", "Ringkasan cerita terlalu pendek.")
 
-        for field_text in (clean_summary, user_stated_feelings, unresolved_context, requested_continuation):
+        for field_text in (
+            clean_summary,
+            user_stated_feelings,
+            unresolved_context,
+            requested_continuation,
+            background_context,
+            user_perspective,
+            user_concerns,
+            latest_development,
+        ):
             if field_text:
                 v = self.policy.contains_sensitive_or_prohibited_content(field_text)
                 if v is not None:
@@ -1559,14 +2065,37 @@ class LongitudinalMemoryStore:
         clean_topic = _clean_text(topic or "general", max_len=60).lower().replace(" ", "_")
         clean_feelings = _clean_text(user_stated_feelings, max_len=140) or None
         clean_intent = _clean_text(user_intent, max_len=100) or None
-        clean_unresolved = _clean_text(unresolved_context, max_len=240) or None
-        clean_cont = _clean_text(requested_continuation, max_len=200) or None
+        clean_unresolved = _clean_text(unresolved_context, max_len=280) or None
+        clean_cont = _clean_text(requested_continuation, max_len=220) or None
         clean_prov = _clean_text(extraction_provenance or "automatic", max_len=40).lower()
         clean_res_state = (
             _clean_text(resolution_state, max_len=24).lower()
             if resolution_state
             else ("unresolved" if (clean_unresolved or clean_cont) else "active")
         )
+        clean_bg = _clean_text(background_context, max_len=360) or None
+        clean_persp = _clean_text(user_perspective, max_len=240) or None
+        clean_concerns = _clean_text(user_concerns, max_len=240) or None
+        clean_latest = _clean_text(latest_development, max_len=280) or None
+        clean_uncert = _clean_text(uncertainty_notes, max_len=220) or None
+
+        clean_facts: list[str] = []
+        for f in key_facts:
+            cf = _clean_text(f, max_len=180)
+            if cf and _norm_key(cf) not in {_norm_key(x) for x in clean_facts}:
+                v = self.policy.contains_sensitive_or_prohibited_content(cf)
+                if v is not None:
+                    raise MemoryPolicyRejectedError(v[0], v[1])
+                clean_facts.append(cf)
+        clean_facts = clean_facts[:10]
+
+        clean_discussed: list[str] = []
+        for d in already_discussed:
+            cd = _clean_text(d, max_len=200)
+            if cd and _norm_key(cd) not in {_norm_key(x) for x in clean_discussed}:
+                clean_discussed.append(cd)
+        clean_discussed = clean_discussed[:8]
+
         imp = importance.strip().lower() if importance else "medium"
         if imp not in ("low", "medium", "high"):
             imp = "medium"
@@ -1574,6 +2103,23 @@ class LongitudinalMemoryStore:
         now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
         now_iso = now_dt.isoformat(timespec="microseconds")
         occ_date = (occurred_date or now_dt.date().isoformat()).strip()[:32]
+
+        clean_chrono: list[dict[str, str]] = []
+        if chronology:
+            for entry in chronology[:12]:
+                if isinstance(entry, dict) and str(entry.get("event", "")).strip():
+                    clean_chrono.append(
+                        {
+                            "date": str(entry.get("date") or occ_date)[:32],
+                            "stage": str(entry.get("stage") or "event")[:32],
+                            "event": _clean_text(str(entry.get("event")), max_len=220),
+                        }
+                    )
+        else:
+            clean_chrono.append(
+                {"date": occ_date, "stage": "initial", "event": _clean_text(clean_summary, max_len=220)}
+            )
+
         conf = round(max(0.0, min(1.0, float(confidence))), 4)
         unique_pids = list(dict.fromkeys(str(pid) for pid in people_ids if pid))
         idem_key = (
@@ -1621,9 +2167,12 @@ class LongitudinalMemoryStore:
                     user_intent, unresolved_context, importance, status,
                     source_request_id, confidence, created_at, updated_at,
                     extraction_provenance, requested_continuation, linked_thread_id,
-                    persistence_status, idempotency_key, resolution_state
+                    persistence_status, idempotency_key, resolution_state,
+                    background_context, key_facts_json, chronology_json,
+                    user_perspective, user_concerns, already_discussed_json,
+                    latest_development, uncertainty_notes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ep_id,
@@ -1643,6 +2192,14 @@ class LongitudinalMemoryStore:
                     linked_thread_id,
                     idem_key,
                     clean_res_state,
+                    clean_bg,
+                    json.dumps(clean_facts, ensure_ascii=False),
+                    json.dumps(clean_chrono, ensure_ascii=False),
+                    clean_persp,
+                    clean_concerns,
+                    json.dumps(clean_discussed, ensure_ascii=False),
+                    clean_latest,
+                    clean_uncert,
                 ),
             )
             for pid in unique_pids:
@@ -1653,10 +2210,171 @@ class LongitudinalMemoryStore:
                     """,
                     (ep_id, pid),
                 )
+            self._insert_episode_revision(
+                conn,
+                episode_id=ep_id,
+                change_type="created",
+                previous_summary=None,
+                new_summary=clean_summary,
+                previous_latest_development=None,
+                new_latest_development=clean_latest,
+                reason=f"Sumber: {clean_prov}",
+                source_request_id=source_request_id,
+                created_at=now_iso,
+            )
             row = conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (ep_id,)).fetchone()
             ep = self._hydrate_episode(conn, row)
             self._index_episode_row(conn, ep)
             return ep, "saved"
+
+    def append_episode_development(
+        self,
+        episode_id: str,
+        *,
+        development_text: str,
+        new_facts: Sequence[str] = (),
+        new_perspective: Optional[str] = None,
+        new_feelings: Optional[str] = None,
+        new_unresolved: Optional[str] = None,
+        requested_continuation: Optional[str] = None,
+        extraction_provenance: Optional[str] = None,
+        change_type: str = "session_development",
+        reason: Optional[str] = None,
+        source_request_id: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> EpisodeRecord:
+        """Evolve an existing episode with a new development while preserving original context & history."""
+        from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+        clean_dev = _clean_text(development_text, max_len=280)
+        if len(clean_dev) < 4:
+            raise MemoryPolicyRejectedError("invalid_development", "Ringkasan perkembangan terlalu pendek.")
+        for field_text in (clean_dev, new_perspective, new_feelings, new_unresolved):
+            if field_text:
+                v = self.policy.contains_sensitive_or_prohibited_content(field_text)
+                if v is not None:
+                    raise MemoryPolicyRejectedError(v[0], v[1])
+
+        now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="microseconds")
+        dev_date = now_dt.date().isoformat()
+
+        with self._mm._transaction() as conn:
+            row = conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Episode {episode_id!r} not found.")
+            existing = self._hydrate_episode(conn, row)
+
+            # Preserve original background_context if not yet populated
+            bg = existing.background_context or existing.summary
+
+            facts = list(existing.key_facts)
+            seen_facts = {_norm_key(x) for x in facts}
+            for nf in new_facts:
+                cnf = _clean_text(nf, max_len=180)
+                if cnf and _norm_key(cnf) not in seen_facts:
+                    v = self.policy.contains_sensitive_or_prohibited_content(cnf)
+                    if v is not None:
+                        raise MemoryPolicyRejectedError(v[0], v[1])
+                    facts.append(cnf)
+                    seen_facts.add(_norm_key(cnf))
+            facts = facts[:10]
+
+            chrono = [dict(c) for c in existing.chronology]
+            if not chrono or _norm_key(str(chrono[-1].get("event", ""))) != _norm_key(clean_dev):
+                chrono.append({"date": dev_date, "stage": change_type[:24], "event": clean_dev})
+            chrono = chrono[-12:]
+
+            discussed = list(existing.already_discussed)
+            if _norm_key(clean_dev) not in {_norm_key(x) for x in discussed}:
+                discussed.append(clean_dev[:200])
+            discussed = discussed[-8:]
+
+            persp = _clean_text(new_perspective, max_len=240) if new_perspective else existing.user_perspective
+            feel = _clean_text(new_feelings, max_len=140) if new_feelings else existing.user_stated_feelings
+            unres = _clean_text(new_unresolved, max_len=280) if new_unresolved else existing.unresolved_context
+            cont = _clean_text(requested_continuation, max_len=220) if requested_continuation else existing.requested_continuation
+            prov = extraction_provenance or existing.extraction_provenance
+
+            conn.execute(
+                """
+                UPDATE memory_episodes
+                SET background_context = ?,
+                    key_facts_json = ?,
+                    chronology_json = ?,
+                    user_perspective = ?,
+                    user_stated_feelings = ?,
+                    unresolved_context = ?,
+                    requested_continuation = ?,
+                    already_discussed_json = ?,
+                    latest_development = ?,
+                    extraction_provenance = ?,
+                    importance = 'high',
+                    updated_at = ?
+                WHERE episode_id = ?
+                """,
+                (
+                    bg,
+                    json.dumps(facts, ensure_ascii=False),
+                    json.dumps(chrono, ensure_ascii=False),
+                    persp,
+                    feel,
+                    unres,
+                    cont,
+                    json.dumps(discussed, ensure_ascii=False),
+                    clean_dev,
+                    prov,
+                    now_iso,
+                    episode_id,
+                ),
+            )
+            self._insert_episode_revision(
+                conn,
+                episode_id=episode_id,
+                change_type=change_type,
+                previous_summary=existing.summary,
+                new_summary=existing.summary,
+                previous_latest_development=existing.latest_development,
+                new_latest_development=clean_dev,
+                reason=reason or "Perkembangan baru pada cerita berjalan.",
+                source_request_id=source_request_id,
+                created_at=now_iso,
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)
+            ).fetchone()
+            ep = self._hydrate_episode(conn, updated_row)
+            self._index_episode_row(conn, ep)
+            return ep
+
+    def list_episode_revisions(self, episode_id: str, *, limit: int = 20) -> list[EpisodeRevision]:
+        """Return versioned revision history for an episodic memory (newest first)."""
+        with self._mm._transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM memory_episode_revisions
+                WHERE episode_id = ?
+                ORDER BY version_number DESC
+                LIMIT ?
+                """,
+                (episode_id, max(1, int(limit))),
+            ).fetchall()
+            return [
+                EpisodeRevision(
+                    revision_id=str(r["revision_id"]),
+                    episode_id=str(r["episode_id"]),
+                    version_number=int(r["version_number"]),
+                    change_type=str(r["change_type"]),
+                    previous_summary=r["previous_summary"],
+                    new_summary=str(r["new_summary"]),
+                    previous_latest_development=r["previous_latest_development"],
+                    new_latest_development=r["new_latest_development"],
+                    reason=r["reason"],
+                    source_request_id=r["source_request_id"],
+                    created_at=str(r["created_at"]),
+                )
+                for r in rows
+            ]
 
     def link_episode_to_thread(self, episode_id: str, thread_id: str) -> None:
         """Link an episode to its ongoing conversation thread inside SQLite."""
@@ -1737,6 +2455,22 @@ class LongitudinalMemoryStore:
                     episode_id,
                 ),
             )
+            if new_summary != existing.summary or new_status != existing.status:
+                self._insert_episode_revision(
+                    conn,
+                    episode_id=episode_id,
+                    change_type="user_edit" if new_summary != existing.summary else "status_change",
+                    previous_summary=existing.summary,
+                    new_summary=new_summary,
+                    previous_latest_development=existing.latest_development,
+                    new_latest_development=existing.latest_development,
+                    reason=(
+                        "Pembaruan ringkasan cerita."
+                        if new_summary != existing.summary
+                        else f"Status berubah menjadi {new_status}."
+                    ),
+                    created_at=now_iso,
+                )
             updated = self._hydrate_episode(
                 conn, conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
             )
@@ -1762,6 +2496,22 @@ class LongitudinalMemoryStore:
                 """,
                 (new_summary, now_iso, episode_id),
             )
+            if new_summary != existing.summary or new_status != existing.status:
+                self._insert_episode_revision(
+                    conn,
+                    episode_id=episode_id,
+                    change_type="user_edit" if new_summary != existing.summary else "status_change",
+                    previous_summary=existing.summary,
+                    new_summary=new_summary,
+                    previous_latest_development=existing.latest_development,
+                    new_latest_development=existing.latest_development,
+                    reason=(
+                        "Pembaruan ringkasan cerita."
+                        if new_summary != existing.summary
+                        else f"Status berubah menjadi {new_status}."
+                    ),
+                    created_at=now_iso,
+                )
             updated = self._hydrate_episode(
                 conn, conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
             )

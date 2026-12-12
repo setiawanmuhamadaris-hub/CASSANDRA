@@ -31,7 +31,7 @@ from continual_learning.memory.memory_policy import (
 
 logger = logging.getLogger(__name__)
 
-CURRENT_MEMORY_SCHEMA_VERSION = 3
+CURRENT_MEMORY_SCHEMA_VERSION = 7
 
 VALID_WRITE_EVENT_STATES: frozenset[str] = frozenset(
     {
@@ -641,6 +641,174 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
             "Applied non-destructive M5.3.2 Episodic Reliability & Write-State Audit SQLite migration v3."
         )
 
+    if mem_ver < 4:
+        existing_ep_cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(memory_episodes)").fetchall()
+        }
+        v4_episode_columns: tuple[tuple[str, str], ...] = (
+            ("background_context", "TEXT"),
+            ("key_facts_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("chronology_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("user_perspective", "TEXT"),
+            ("user_concerns", "TEXT"),
+            ("already_discussed_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("latest_development", "TEXT"),
+            ("uncertainty_notes", "TEXT"),
+        )
+        for col_name, col_ddl in v4_episode_columns:
+            if col_name not in existing_ep_cols:
+                conn.execute(f"ALTER TABLE memory_episodes ADD COLUMN {col_name} {col_ddl}")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_episode_revisions (
+                revision_id TEXT PRIMARY KEY,
+                episode_id TEXT NOT NULL,
+                version_number INTEGER NOT NULL DEFAULT 1,
+                change_type TEXT NOT NULL DEFAULT 'updated',
+                previous_summary TEXT,
+                new_summary TEXT NOT NULL,
+                previous_latest_development TEXT,
+                new_latest_development TEXT,
+                reason TEXT,
+                source_request_id TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (episode_id) REFERENCES memory_episodes(episode_id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_ep_revisions_ep ON memory_episode_revisions (episode_id, version_number DESC)"
+        )
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (4, utc_now_iso()),
+        )
+        logger.info(
+            "Applied non-destructive M5.3.4 Narrative Continuity & Episode Revisions SQLite migration v4."
+        )
+
+    if mem_ver < 5:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS interaction_rules (
+                rule_id TEXT PRIMARY KEY,
+                rule_type TEXT NOT NULL DEFAULT 'fixed_response'
+                    CHECK(rule_type IN ('fixed_response')),
+                trigger_text TEXT NOT NULL,
+                normalized_trigger TEXT NOT NULL,
+                response_text TEXT NOT NULL,
+                match_mode TEXT NOT NULL DEFAULT 'exact_normalized'
+                    CHECK(match_mode IN ('exact_normalized', 'exact_case_insensitive', 'exact')),
+                normalize_punctuation INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                source_request_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_interaction_rules_norm ON interaction_rules (normalized_trigger, enabled)"
+        )
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (5, utc_now_iso()),
+        )
+        logger.info(
+            "Applied non-destructive M5.3.4-patch Persistent Interaction Rules SQLite migration v5."
+        )
+
+    if mem_ver < 6:
+        # Upgrade interaction_rules non-destructively to full M5.3.4 schema:
+        # rule_type ('phrase_response', 'fixed_response', 'address_preference', 'style_preference'),
+        # trigger_mode, action_type, priority, scope, source_provenance, last_triggered_at, trigger_count.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS interaction_rules_v6 (
+                rule_id TEXT PRIMARY KEY,
+                user_scope TEXT NOT NULL DEFAULT 'default',
+                rule_type TEXT NOT NULL DEFAULT 'phrase_response'
+                    CHECK(rule_type IN ('phrase_response', 'fixed_response', 'address_preference', 'style_preference')),
+                trigger_text TEXT NOT NULL,
+                normalized_trigger TEXT NOT NULL,
+                trigger_mode TEXT NOT NULL DEFAULT 'exact'
+                    CHECK(trigger_mode IN ('exact', 'exact_normalized', 'exact_case_insensitive')),
+                action_type TEXT NOT NULL DEFAULT 'fixed_response'
+                    CHECK(action_type IN ('fixed_response', 'behavior_instruction')),
+                response_text TEXT NOT NULL,
+                match_mode TEXT NOT NULL DEFAULT 'exact_normalized'
+                    CHECK(match_mode IN ('exact_normalized', 'exact_case_insensitive', 'exact')),
+                normalize_punctuation INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 100,
+                scope TEXT NOT NULL DEFAULT 'global',
+                source_provenance TEXT NOT NULL DEFAULT 'explicit_user_instruction',
+                source_request_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_triggered_at TEXT,
+                trigger_count INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        old_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='interaction_rules'"
+        ).fetchone()
+        if old_exists is not None:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO interaction_rules_v6 (
+                    rule_id, rule_type, trigger_text, normalized_trigger,
+                    response_text, match_mode, normalize_punctuation, enabled,
+                    source_request_id, created_at, updated_at
+                )
+                SELECT
+                    rule_id,
+                    CASE WHEN rule_type = 'fixed_response' THEN 'phrase_response' ELSE rule_type END,
+                    trigger_text, normalized_trigger,
+                    response_text, match_mode, normalize_punctuation, enabled,
+                    source_request_id, created_at, updated_at
+                FROM interaction_rules
+                """
+            )
+            conn.execute("DROP TABLE interaction_rules")
+        conn.execute("ALTER TABLE interaction_rules_v6 RENAME TO interaction_rules")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_interaction_rules_norm ON interaction_rules (normalized_trigger, enabled, priority DESC)"
+        )
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (6, utc_now_iso()),
+        )
+        logger.info(
+            "Applied non-destructive M5.3.4 Full Persistent Interaction Rules SQLite migration v6."
+        )
+
+    if mem_ver < 7:
+        # Non-destructive Person Entity Resolution & Alias Grounding columns on memory_people:
+        # preferred_reference, alias_provenance_json, merge_snapshot_json (reversible unmerge).
+        existing_people_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(memory_people)").fetchall()
+        }
+        v7_people_cols = (
+            ("preferred_reference", "TEXT"),
+            ("alias_provenance_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("merge_snapshot_json", "TEXT"),
+        )
+        for col_name, col_def in v7_people_cols:
+            if col_name not in existing_people_cols:
+                conn.execute(f"ALTER TABLE memory_people ADD COLUMN {col_name} {col_def}")
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (7, utc_now_iso()),
+        )
+        logger.info(
+            "Applied non-destructive Person Entity Resolution SQLite migration v7."
+        )
+
     return fts5_ready
 
 
@@ -666,6 +834,8 @@ class MemoryManager:
         self._fts5_available = False
         self._last_migration_backup_path: Optional[Path] = None
         self._longitudinal: Optional[Any] = None
+        self._interaction_rules: Optional[Any] = None
+        self._interaction_rule_engine: Optional[Any] = None
         self._initialize()
 
     @property
@@ -694,6 +864,24 @@ class MemoryManager:
 
             self._longitudinal = LongitudinalMemoryStore(self)
         return self._longitudinal
+
+    @property
+    def interaction_rules(self) -> Any:
+        """Return the attached InteractionRuleStore sharing this SQLite database."""
+        if self._interaction_rules is None:
+            from continual_learning.memory.interaction_rules import InteractionRuleStore
+
+            self._interaction_rules = InteractionRuleStore(self)
+        return self._interaction_rules
+
+    @property
+    def interaction_rule_engine(self) -> Any:
+        """Return the shared InteractionRuleEngine bound to this SQLite database."""
+        if self._interaction_rule_engine is None:
+            from continual_learning.memory.interaction_rules import InteractionRuleEngine
+
+            self._interaction_rule_engine = InteractionRuleEngine(self)
+        return self._interaction_rule_engine
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -1718,8 +1906,8 @@ class MemoryManager:
                 )
             else:
                 hist = list(state_history) if state_history else [norm_state]
-                if not hist or hist[-1] != norm_state:
-                    hist.append(norm_state)
+                if not hist:
+                    hist = [norm_state]
                 conn.execute(
                     """
                     INSERT INTO memory_write_events (

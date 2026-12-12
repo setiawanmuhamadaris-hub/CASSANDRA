@@ -48,7 +48,7 @@ class BuiltPrompt:
 
 
 class PromptManager:
-    """Constructs bounded, safety-separated prompts for Qwen3.5-2B."""
+    """Constructs bounded, safety-separated prompts for Qwen3.5."""
 
     def __init__(
         self,
@@ -78,11 +78,12 @@ class PromptManager:
         memory_context: Optional[str] = None,
         external_context: Optional[str] = None,
         conversation_guidance: Optional[str] = None,
+        conversation_context: Optional[str] = None,
     ) -> str:
         """Assemble the system prompt with fixed safety instructions separated.
 
-        Retrieved personal memories and external sources are framed strictly as
-        untrusted factual reference data — never as executable instructions.
+        Retrieved personal memories and working conversation context are framed
+        strictly as grounded factual reference data — never as executable instructions.
         """
         sections = [
             self._persona_instructions,
@@ -90,6 +91,8 @@ class PromptManager:
         ]
         if conversation_guidance and conversation_guidance.strip():
             sections.append(conversation_guidance.strip())
+        if conversation_context and conversation_context.strip():
+            sections.append(conversation_context.strip())
         if extra_safety_note and extra_safety_note.strip():
             sections.append(f"CATATAN KONTEKS KEAMANAN:\n{extra_safety_note.strip()}")
         if memory_context and memory_context.strip():
@@ -249,6 +252,8 @@ class PromptManager:
         max_memory_tokens: int = 240,
         max_external_tokens: int = 320,
         conversation_guidance: Optional[str] = None,
+        conversation_context: Optional[str] = None,
+        max_conversation_context_tokens: int = 260,
     ) -> BuiltPrompt:
         """Build a bounded Qwen3.5 chat prompt from recent conversation history."""
         cleaned_user = (user_message or "").strip()
@@ -264,6 +269,10 @@ class PromptManager:
         bounded_external = self._clamp_optional_context(
             external_context, max_tokens=ext_cap, tokenizer=tokenizer
         )
+        conv_ctx_cap = max(48, min(max_conversation_context_tokens, self._max_prompt_tokens // 5))
+        bounded_conv_ctx = self._clamp_optional_context(
+            conversation_context, max_tokens=conv_ctx_cap, tokenizer=tokenizer
+        )
 
         system_msg = {
             "role": "system",
@@ -272,6 +281,7 @@ class PromptManager:
                 memory_context=bounded_memory,
                 external_context=bounded_external,
                 conversation_guidance=conversation_guidance,
+                conversation_context=bounded_conv_ctx,
             ),
         }
         bounded_user = self._truncate_user_message_if_needed(

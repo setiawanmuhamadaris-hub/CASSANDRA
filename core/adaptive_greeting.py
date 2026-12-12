@@ -334,7 +334,7 @@ class AdaptiveGreetingEngine:
         cancel_event: Optional[object] = None,
         record_timestamp: bool = True,
     ) -> GreetingResult:
-        """Generate ONE dynamic, privacy-safe Indonesian greeting via loaded Qwen3.5-2B.
+        """Generate ONE dynamic, privacy-safe Indonesian greeting via loaded Qwen3.5.
 
         Falls back gracefully to ``generate_greeting()`` if the model is unavailable,
         cancelled, fails, or produces output violating privacy/grounding guards.

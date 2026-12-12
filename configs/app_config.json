@@ -14,11 +14,11 @@
     "opacity": 0.98
   },
   "model": {
-    "model_id": "qwen35-2b-q4-k-m",
-    "base_model": "Qwen/Qwen3.5-2B",
+    "model_id": "qwen35-4b-q4-k-m",
+    "base_model": "Qwen/Qwen3.5-4B",
     "runtime_backend": "llama.cpp",
     "quantization": "Q4_K_M",
-    "model_path": "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf",
+    "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
     "enable_thinking": false,
     "lazy_load": false
   },
@@ -30,12 +30,12 @@
   },
   "llama_cpp": {
     "binary_path": "tools/llama.cpp/llama-server.exe",
-    "model_path": "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf",
-    "model_alias": "qwen35-2b-q4-k-m",
-    "base_model": "Qwen/Qwen3.5-2B",
+    "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
+    "model_alias": "qwen35-4b-q4-k-m",
+    "base_model": "Qwen/Qwen3.5-4B",
     "quantization": "Q4_K_M",
     "expected_architecture": "qwen35",
-    "expected_sha256": "9a3d0aa6c920f096441139b6a254542da855223fdad06855ea00c6c087fd713d",
+    "expected_sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
     "host": "127.0.0.1",
     "port": 12345,
     "n_gpu_layers": 99,
@@ -57,28 +57,28 @@
     "max_tool_rounds": 3
   },
   "model_registry": {
-    "default_active_model_id": "qwen35-2b-q4-k-m",
+    "default_active_model_id": "qwen35-4b-q4-k-m",
     "fallback_model_id": null,
     "min_free_ram_mb": 512,
     "min_free_vram_mb": 1600,
     "registered_models": [
       {
-        "model_id": "qwen35-2b-q4-k-m",
-        "display_name": "Qwen3.5-2B Q4_K_M",
-        "base_model": "Qwen/Qwen3.5-2B",
-        "base_model_revision": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+        "model_id": "qwen35-4b-q4-k-m",
+        "display_name": "Qwen3.5-4B Q4_K_M",
+        "base_model": "Qwen/Qwen3.5-4B",
+        "base_model_revision": "ggml-org/Qwen3.5-4B-GGUF",
         "runtime_backend": "llama.cpp",
         "quantization": "Q4_K_M",
-        "model_path": "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf",
-        "model_sha256": "9a3d0aa6c920f096441139b6a254542da855223fdad06855ea00c6c087fd713d",
+        "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
+        "model_sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
         "context_length": 4096,
         "runtime_version": "1.1.0-dev (build 1, commit 59b716523)",
         "adapter_path": null,
         "training_stage": "base",
         "parent_model_id": null,
         "status": "stable",
-        "evaluation_report_path": "docs/QWEN35_MIGRATION_AND_CLEANUP_REPORT.md",
-        "notes": "Model utama lokal CASSANDRA pada RTX 3050 6 GB via llama.cpp CUDA (text/chat + tool calling)."
+        "evaluation_report_path": "docs/M5_4_1_QWEN35_4B_PRODUCTION_MIGRATION.md",
+        "notes": "Satu-satunya model produksi utama lokal CASSANDRA (Qwen3.5-4B Q4_K_M via llama.cpp CUDA, 33/33 GPU layer offload pada RTX 3050 6 GB, default ctx=4096)."
       }
     ]
   },
@@ -129,6 +129,6 @@
     "evaluations_dir": "data/evaluations",
     "monitoring_dir": "data/monitoring",
     "models_dir": "models",
-    "gguf_dir": "models/gguf/qwen35-2b"
+    "gguf_dir": "models/gguf/qwen35-4b"
   }
 }

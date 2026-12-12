@@ -98,11 +98,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "opacity": 0.98,
     },
     "model": {
-        "model_id": "qwen35-2b-q4-k-m",
-        "base_model": "Qwen/Qwen3.5-2B",
+        "model_id": "qwen35-4b-q4-k-m",
+        "base_model": "Qwen/Qwen3.5-4B",
         "runtime_backend": "llama.cpp",
         "quantization": "Q4_K_M",
-        "model_path": "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf",
+        "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
         "enable_thinking": False,
         "lazy_load": False,
     },
@@ -114,12 +114,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "llama_cpp": {
         "binary_path": "tools/llama.cpp/llama-server.exe",
-        "model_path": "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf",
-        "model_alias": "qwen35-2b-q4-k-m",
-        "base_model": "Qwen/Qwen3.5-2B",
+        "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
+        "model_alias": "qwen35-4b-q4-k-m",
+        "base_model": "Qwen/Qwen3.5-4B",
         "quantization": "Q4_K_M",
         "expected_architecture": "qwen35",
-        "expected_sha256": "9a3d0aa6c920f096441139b6a254542da855223fdad06855ea00c6c087fd713d",
+        "expected_sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
         "host": "127.0.0.1",
         "port": 12345,
         "n_gpu_layers": 99,
@@ -141,7 +141,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_tool_rounds": 3,
     },
     "model_registry": {
-        "default_active_model_id": "qwen35-2b-q4-k-m",
+        "default_active_model_id": "qwen35-4b-q4-k-m",
         "fallback_model_id": None,
         "min_free_ram_mb": 512,
         "min_free_vram_mb": 1600,
@@ -154,6 +154,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "memory": {
         "auto_memory_enabled": True,
+        "rust_backend_mode": "auto",
         "min_confidence": 0.65,
         "top_k_retrieval": 4,
         "max_context_tokens": 220,
@@ -193,7 +194,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "evaluations_dir": "data/evaluations",
         "monitoring_dir": "data/monitoring",
         "models_dir": "models",
-        "gguf_dir": "models/gguf/qwen35-2b",
+        "gguf_dir": "models/gguf/qwen35-4b",
     },
 }
 
@@ -778,8 +779,16 @@ class ChatSessionController(QObject):
                 )
 
             self._busy = False
-            if getattr(result, "resolution_source", "model") == "personal_memory":
+            res_source = getattr(result, "resolution_source", "model")
+            if res_source in ("interaction_rule_saved", "interaction_rule_deleted", "interaction_rule"):
+                # Immediately notify any open MemoryManagementDialog to refresh Tab 7!
+                self.memory_updated.emit(
+                    {"source": res_source, "request_id": result.request_id}
+                )
+            if res_source == "personal_memory":
                 meta = f"Memori pribadi lokal · {result.model_id}"
+            elif res_source in ("interaction_rule", "interaction_rule_saved", "interaction_rule_deleted"):
+                meta = f"Aturan interaksi lokal · {result.model_id}"
             elif result.used_model:
                 backend_tag = (
                     f" ({result.runtime_backend})"
@@ -1498,6 +1507,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     widget.chat_panel.memory_requested.connect(_open_memory_dialog)
 
+    def _on_memory_updated_refresh_dialog(_batch: object) -> None:
+        if active_memory_dlg[0] is not None and active_memory_dlg[0].isVisible():
+            try:
+                active_memory_dlg[0].refresh_memories()
+            except Exception:
+                pass
+
+    controller.memory_updated.connect(_on_memory_updated_refresh_dialog)
+
     tray: Optional[QSystemTrayIcon] = None
     if not args.no_tray:
         tray = create_tray_icon(
@@ -1562,9 +1580,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                     if result.runtime_backend == "llama.cpp"
                     else result.runtime_backend
                 )
+                active_mv = model_registry.get_active_model()
+                model_lbl = (
+                    f"{active_mv.display_name} ({result.model_id})"
+                    if active_mv is not None and active_mv.model_id == result.model_id
+                    else result.model_id
+                )
                 widget.chat_panel.set_model_loaded(
                     True,
-                    detail=f"Siap · {result.model_id} aktif ({backend_lbl})",
+                    detail=f"Siap · {model_lbl} aktif ({backend_lbl})",
                 )
                 if (
                     result.greeting_result is not None

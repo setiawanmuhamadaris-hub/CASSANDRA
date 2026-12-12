@@ -446,6 +446,8 @@ class ModelMonitoringDialog(QDialog):
                 quant_info = m.quantization or "GGUF"
                 ctx_info = f"ctx={m.context_length}" if m.context_length else "ctx=4096"
                 extra_info = f"Runtime: llama.cpp ({quant_info}, {ctx_info}, {sha_short})"
+                if m.model_sha256:
+                    self._active_model_label.setToolTip(f"SHA-256 lengkap: {m.model_sha256}")
             elif m.adapter_path and m.adapter_sha256:
                 extra_info = f"Adapter: {m.adapter_path} (SHA-256: {m.adapter_sha256[:12]}...)"
             elif m.adapter_path:
@@ -494,7 +496,7 @@ class ModelMonitoringDialog(QDialog):
             avail, avail_note = resolve_adapter_availability(
                 mv, project_root=self._registry.project_root
             )
-            marker = "[AKTIF] " if mv.active_status else ""
+            marker = "[PRODUKSI · AKTIF] " if (mv.active_status and len(models) == 1) else ("[AKTIF] " if mv.active_status else "")
             backend_tag = f" [{mv.runtime_backend}]" if mv.runtime_backend == "llama.cpp" else ""
             if avail:
                 avail_tag = ""

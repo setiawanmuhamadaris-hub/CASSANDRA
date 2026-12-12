@@ -76,8 +76,8 @@ class LlamaServerConfig:
     """Configuration for launching CASSANDRA's local llama-server subprocess."""
 
     binary_path: str = "tools/llama.cpp/llama-server.exe"
-    model_path: str = "models/gguf/qwen35-2b/Qwen3.5-2B-Q4_K_M.gguf"
-    model_alias: str = "qwen35-2b-q4-k-m"
+    model_path: str = "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf"
+    model_alias: str = "qwen35-4b-q4-k-m"
     expected_architecture: Optional[str] = "qwen35"
     expected_sha256: Optional[str] = None
     host: str = "127.0.0.1"
@@ -595,7 +595,7 @@ class LlamaServerManager:
             )
 
             t0 = time.perf_counter()
-            effective_alias = (model_alias or self._config.model_alias or "qwen35-2b-q4-k-m").strip()
+            effective_alias = (model_alias or self._config.model_alias or "qwen35-4b-q4-k-m").strip()
 
             try:
                 if self._popen_factory is not None:

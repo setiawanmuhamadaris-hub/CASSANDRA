@@ -48,8 +48,11 @@ from core.conversation_depth import (
 )
 from core.conversation_policy import (
     enforce_question_budget,
+    enforce_singular_person_reference,
+    sanitize_assistant_experience_hallucinations,
     sanitize_first_meeting_claims,
 )
+from core.conversation_state import ConversationStateTracker
 from core.prompt_manager import PROMPT_VERSION, PromptManager
 from core.safety import SAFETY_POLICY_VERSION, RiskLevel, SafetyAction, SafetyGuard
 from core.tool_orchestrator import ToolOrchestrator
@@ -210,7 +213,49 @@ class InferenceEngine:
         self._critical_min_free_ram_mb = float(critical_min_free_ram_mb)
         self._critical_min_free_vram_mb = float(critical_min_free_vram_mb)
         self._max_memory_context_tokens = max(48, int(max_memory_context_tokens))
+        self._conversation_state = ConversationStateTracker()
         self._inference_lock = threading.Lock()
+
+    @property
+    def conversation_state(self) -> ConversationStateTracker:
+        """Return the active working-memory ConversationStateTracker (M5.3.6)."""
+        return self._conversation_state
+
+    def _sync_conversation_state_card(
+        self,
+        *,
+        history: Optional[Sequence[dict[str, str]]],
+        cleaned_message: str,
+        resolved_people: Sequence[Any] = (),
+        retrieved_episodes: Sequence[Any] = (),
+        allow_card: bool = True,
+    ) -> tuple[str, Optional[str]]:
+        """Update working semantic-role state and build compact context card when relevant."""
+        try:
+            known_people: Sequence[Any] = ()
+            if self._memory_retriever is not None and hasattr(self._memory_retriever, "manager"):
+                try:
+                    known_people = self._memory_retriever.manager.longitudinal.list_people(
+                        status="active", limit=50
+                    )
+                except Exception:
+                    known_people = ()
+            self._conversation_state.sync_from_conversation(
+                history=history,
+                current_user_message=cleaned_message,
+                known_people=known_people,
+                resolved_people=resolved_people,
+                retrieved_episodes=retrieved_episodes,
+            )
+            if not allow_card:
+                return "", None
+            return (
+                self._conversation_state.build_context_card(),
+                self._conversation_state.ambiguous_pronoun_hint,
+            )
+        except Exception as exc:
+            logger.debug("ConversationStateTracker skipped safely: %s", exc)
+            return "", None
 
     @classmethod
     def from_config(
@@ -681,6 +726,7 @@ class InferenceEngine:
         status_callback: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         max_new_tokens: Optional[int] = None,
+        seed: Optional[int] = None,
     ) -> InferenceResult:
         """Generate a safe local conversational response in Indonesian.
 
@@ -842,6 +888,200 @@ class InferenceEngine:
                     model_sha256=model_sha256,
                 )
 
+        # 1b. Priority 2 & 3 (M5.3.4 / M5.3.5): Persistent InteractionRuleEngine (Pre-Inference)
+        # Priority order: Safety (1) -> Explicit current rule command (2) -> Matching fixed_response rule (3)
+        if self._memory_retriever is not None:
+            try:
+                from continual_learning.memory.interaction_rules import (
+                    RULE_CREATE_LIFECYCLE,
+                    RULE_DELETE_LIFECYCLE,
+                    extract_interaction_rule_command,
+                    extract_interaction_rule_delete_command,
+                )
+                from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+                rule_engine = self._memory_retriever.manager.interaction_rule_engine
+                rule_store = rule_engine.store
+                create_cmd = extract_interaction_rule_command(cleaned_message)
+                delete_cmd = extract_interaction_rule_delete_command(cleaned_message)
+
+                if create_cmd is not None:
+                    trig, resp = create_cmd
+                    try:
+                        saved_rule = rule_store.save_rule(
+                            trigger_text=trig,
+                            response_text=resp,
+                            rule_type="phrase_response",
+                            trigger_mode="exact",
+                            action_type="fixed_response",
+                            source_provenance="explicit_user_instruction",
+                            source_request_id=request_id,
+                        )
+                        rule_engine.ensure_consistent()
+                    except MemoryPolicyRejectedError as exc:
+                        rule_engine.record_persistence_error("validation_failed", str(exc))
+                        self._memory_retriever.manager.record_write_event(
+                            state="policy_rejected",
+                            intent_type="interaction_rule_save",
+                            target_type="interaction_rule",
+                            source_request_id=request_id,
+                            topic="phrase_response",
+                            state_history=["received", "extracting", "validation_failed"],
+                            reason_code=exc.reason_code,
+                            reason_detail=exc.detail,
+                        )
+                        raise
+                    except Exception as exc:
+                        rule_engine.record_persistence_error(
+                            "persistence_failed", f"{type(exc).__name__}: {exc}"
+                        )
+                        self._memory_retriever.manager.record_write_event(
+                            state="persistence_failed",
+                            intent_type="interaction_rule_save",
+                            target_type="interaction_rule",
+                            source_request_id=request_id,
+                            topic="phrase_response",
+                            state_history=["received", "extracting", "validated", "saving", "persistence_failed"],
+                            reason_code="persistence_failed",
+                            reason_detail=f"{type(exc).__name__}: {exc}",
+                        )
+                        raise
+
+                    self._memory_retriever.manager.record_write_event(
+                        state="committed",
+                        intent_type="interaction_rule_save",
+                        target_type="interaction_rule",
+                        source_request_id=request_id,
+                        target_id=saved_rule.rule_id,
+                        topic=saved_rule.rule_type,
+                        state_history=list(RULE_CREATE_LIFECYCLE),
+                        reason_code="rule_committed_and_loaded",
+                        reason_detail="Aturan interaksi persisten tersimpan di SQLite dan dimuat ke runtime.",
+                    )
+                    elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
+                    _safe_log(
+                        status="success",
+                        latency_ms=elapsed_ms,
+                        device="rule_local",
+                    )
+                    return InferenceResult(
+                        response_text=(
+                            f"Siap, aturan tersimpan permanen: setiap kamu kirim \"{saved_rule.trigger_text}\", "
+                            f"aku akan menjawab persis \"{saved_rule.response_text}\"."
+                        ),
+                        latency_ms=round(elapsed_ms, 2),
+                        prompt_tokens=0,
+                        generated_tokens=0,
+                        peak_vram_mb=None,
+                        used_model=False,
+                        safety_action=assessment.action,
+                        risk_level=assessment.risk_level,
+                        thinking_disabled=True,
+                        model_id=active_model_id,
+                        device="rule_local",
+                        dtype=self.active_backend.dtype_name,
+                        post_safety_override=False,
+                        request_id=request_id,
+                        adapter_sha256=adapter_sha256,
+                        tokens_per_second=None,
+                        resolution_source="interaction_rule_saved",
+                        runtime_backend=runtime_backend,
+                        runtime_version=runtime_version,
+                        model_sha256=model_sha256,
+                    )
+
+                if delete_cmd is not None:
+                    removed = rule_store.delete_rule_by_trigger(
+                        delete_cmd, source_request_id=request_id
+                    )
+                    rule_engine.ensure_consistent()
+                    self._memory_retriever.manager.record_write_event(
+                        state="committed" if removed > 0 else "cancelled",
+                        intent_type="interaction_rule_delete",
+                        target_type="interaction_rule",
+                        source_request_id=request_id,
+                        topic="phrase_response",
+                        state_history=(
+                            list(RULE_DELETE_LIFECYCLE)
+                            if removed > 0
+                            else ["delete_requested", "cancelled"]
+                        ),
+                        reason_code="deletion_confirmed" if removed > 0 else "not_found",
+                        reason_detail=(
+                            "Aturan interaksi dihapus dari SQLite dan cache runtime diperbarui."
+                            if removed > 0
+                            else "Aturan tidak ditemukan."
+                        ),
+                    )
+                    elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
+                    _safe_log(
+                        status="success",
+                        latency_ms=elapsed_ms,
+                        device="rule_local",
+                    )
+                    msg = (
+                        f"Aturan untuk \"{delete_cmd}\" sudah dihapus."
+                        if removed > 0
+                        else f"Tidak ditemukan aturan aktif untuk \"{delete_cmd}\"."
+                    )
+                    return InferenceResult(
+                        response_text=msg,
+                        latency_ms=round(elapsed_ms, 2),
+                        prompt_tokens=0,
+                        generated_tokens=0,
+                        peak_vram_mb=None,
+                        used_model=False,
+                        safety_action=assessment.action,
+                        risk_level=assessment.risk_level,
+                        thinking_disabled=True,
+                        model_id=active_model_id,
+                        device="rule_local",
+                        dtype=self.active_backend.dtype_name,
+                        post_safety_override=False,
+                        request_id=request_id,
+                        adapter_sha256=adapter_sha256,
+                        tokens_per_second=None,
+                        resolution_source="interaction_rule_deleted",
+                        runtime_backend=runtime_backend,
+                        runtime_version=runtime_version,
+                        model_sha256=model_sha256,
+                    )
+
+                rule_eval = rule_engine.evaluate(cleaned_message, request_id=request_id)
+                if rule_eval.matched and rule_eval.response_text is not None:
+                    # Deterministic fixed_response execution: bypass LLM completely,
+                    # return EXACT response_text with zero intro/paraphrase/commentary.
+                    elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
+                    _safe_log(
+                        status="success",
+                        latency_ms=elapsed_ms,
+                        device="rule_local",
+                    )
+                    return InferenceResult(
+                        response_text=rule_eval.response_text,
+                        latency_ms=round(elapsed_ms, 2),
+                        prompt_tokens=0,
+                        generated_tokens=0,
+                        peak_vram_mb=None,
+                        used_model=False,
+                        safety_action=assessment.action,
+                        risk_level=assessment.risk_level,
+                        thinking_disabled=True,
+                        model_id=active_model_id,
+                        device="rule_local",
+                        dtype=self.active_backend.dtype_name,
+                        post_safety_override=False,
+                        request_id=request_id,
+                        adapter_sha256=adapter_sha256,
+                        tokens_per_second=None,
+                        resolution_source="interaction_rule",
+                        runtime_backend=runtime_backend,
+                        runtime_version=runtime_version,
+                        model_sha256=model_sha256,
+                    )
+            except Exception as exc:
+                logger.warning("Interaction rule check skipped safely: %s", exc)
+
         # 2. Acquire exclusive model lock so no concurrent GPU generation occurs
         with self._inference_lock:
             active_model_id = self.active_model_id
@@ -859,7 +1099,7 @@ class InferenceEngine:
                 )
                 raise InferenceCancelledError("Permintaan dibatalkan.")
 
-            # 2a. llama.cpp backend path (Qwen3.5-2B Q4_K_M + optional policy-gated tools)
+            # 2a. llama.cpp backend path (Qwen3.5-4B Q4_K_M + optional policy-gated tools)
             if self._active_backend_name == "llama.cpp" and self._llama_backend is not None:
                 llama_result = self._run_llama_cpp_locked(
                     cleaned_message=cleaned_message,
@@ -871,6 +1111,7 @@ class InferenceEngine:
                     cancel_event=cancel_event,
                     max_new_tokens=max_new_tokens,
                     safe_log=_safe_log,
+                    seed=seed,
                 )
                 if llama_result is not None:
                     return llama_result
@@ -923,6 +1164,7 @@ class InferenceEngine:
             strategy = self._decide_conversation_strategy(cleaned_message, history=history)
             memory_context_block: Optional[str] = None
             retrieved_memory_ids: tuple[str, ...] = ()
+            resolved_people_for_turn: Sequence[Any] = ()
             if self._memory_retriever is not None and strategy.memory_relevance_allowed:
                 try:
                     retrieval = self._memory_retriever.retrieve(
@@ -935,6 +1177,7 @@ class InferenceEngine:
                     if retrieval.context_block:
                         memory_context_block = retrieval.context_block
                         retrieved_memory_ids = retrieval.memory_ids
+                    resolved_people_for_turn = getattr(retrieval, "resolved_people", ())
                 except Exception as exc:
                     logger.warning(
                         "Personal memory retrieval skipped safely (%s): %s",
@@ -942,15 +1185,31 @@ class InferenceEngine:
                         exc,
                     )
 
-            # 4. Build bounded Qwen3.5 non-thinking Indonesian prompt with ACI strategy
+            # 4. Build bounded Qwen3.5 non-thinking Indonesian prompt with ACI strategy & working state card
+            allow_state_card = bool(
+                strategy.memory_relevance_allowed
+                or strategy.user_need.value == "correct_assistant"
+            )
+            conv_context_card, _state_ambig = self._sync_conversation_state_card(
+                history=history,
+                cleaned_message=cleaned_message,
+                resolved_people=resolved_people_for_turn,
+                allow_card=allow_state_card,
+            )
+            effective_mem_tokens = (
+                max(self._max_memory_context_tokens, 500)
+                if (resolved_people_for_turn or (memory_context_block and "CONFIRMED_USER_FACTS:" in memory_context_block))
+                else self._max_memory_context_tokens
+            )
             built = self._prompt_manager.build_prompt(
                 user_message=cleaned_message,
                 history=history,
                 tokenizer=tokenizer,
                 extra_safety_note=assessment.extra_system_instruction,
                 memory_context=memory_context_block,
-                max_memory_tokens=self._max_memory_context_tokens,
+                max_memory_tokens=effective_mem_tokens,
                 conversation_guidance=strategy.instruction_block,
+                conversation_context=conv_context_card or None,
             )
 
             torch_module = self._loader._get_torch()
@@ -1072,14 +1331,20 @@ class InferenceEngine:
                     new_tokens,
                     skip_special_tokens=True,
                 )
-                cleaned_reply = enforce_question_budget(
-                    sanitize_first_meeting_claims(
-                        PromptManager.strip_markdown_markers(
-                            PromptManager.strip_residual_think_tags(str(raw_text))
+                cleaned_reply = sanitize_assistant_experience_hallucinations(
+                    enforce_singular_person_reference(
+                        enforce_question_budget(
+                            sanitize_first_meeting_claims(
+                                PromptManager.strip_markdown_markers(
+                                    PromptManager.strip_residual_think_tags(str(raw_text))
+                                ),
+                                is_first_meeting=strategy.is_first_meeting,
+                            ),
+                            max_questions=strategy.max_questions,
                         ),
-                        is_first_meeting=strategy.is_first_meeting,
-                    ),
-                    max_questions=strategy.max_questions,
+                        resolved_people=resolved_people_for_turn,
+                        user_message=cleaned_message,
+                    )
                 )
 
                 # Guard against small-LLM in-context verbatim echoing of the prior assistant turn
@@ -1263,6 +1528,7 @@ class InferenceEngine:
         cancel_event: Optional[threading.Event],
         max_new_tokens: Optional[int],
         safe_log: Callable[..., None],
+        seed: Optional[int] = None,
     ) -> Optional[InferenceResult]:
         """Execute one turn through LlamaCppBackend (+ optional ToolOrchestrator).
 
@@ -1360,6 +1626,7 @@ class InferenceEngine:
         strategy = self._decide_conversation_strategy(cleaned_message, history=history)
         memory_context_block: Optional[str] = None
         retrieved_memory_ids: tuple[str, ...] = ()
+        resolved_people_for_turn: Sequence[Any] = ()
         turn_guidance = strategy.instruction_block
         if self._memory_retriever is not None and strategy.memory_relevance_allowed:
             try:
@@ -1428,12 +1695,52 @@ class InferenceEngine:
                 elif getattr(retrieval, "resolved_people", ()) or getattr(
                     retrieval, "retrieved_episodes", ()
                 ):
+                    rp_list = getattr(retrieval, "resolved_people", ())
+                    resolved_people_for_turn = rp_list
+                    if len(rp_list) == 1:
+                        p0 = rp_list[0]
+                        pref_ref = getattr(p0, "effective_reference", None) or getattr(p0, "canonical_name", "")
+                        all_nms = getattr(p0, "all_names", (getattr(p0, "canonical_name", ""),))
+                        alias_clause = (
+                            f" ({' dan '.join(all_nms[:4])} adalah SATU ORANG yang sama)"
+                            if len(all_nms) >= 2
+                            else ""
+                        )
+                        turn_guidance += (
+                            f"\n- ATURAN REFERENSI ORANG TUNGGAL: Konteks ini membahas SATU orang terkonfirmasi: "
+                            f"{pref_ref}{alias_clause}. Utamakan menyebut \"{pref_ref}\" secara natural, gunakan "
+                            "kata ganti tunggal \"dia\" bila sesuai, dan JANGAN PERNAH menyebut satu orang ini "
+                            "sebagai \"mereka\". Jangan berulang kali mengumumkan bahwa kamu mengingat namanya."
+                        )
                     turn_guidance += (
                         "\n- KONTINUITAS MEMORI LONGITUDINAL: Pesan pengguna terhubung dengan orang/cerita "
                         "terverifikasi di REFERENSI DATA PENGGUNA. Tunjukkan bahwa kamu mengingat konteks "
-                        "sebelumnya secara natural (misalnya menyebut nama orang atau inti cerita sebelumnya "
-                        "secara singkat), jangan bertanya ulang siapa orang itu atau hal yang sudah dijelaskan."
+                        "sebelumnya secara natural (misalnya menyebut nama panggilan orang atau inti cerita sebelumnya "
+                        "secara singkat), jangan bertanya ulang siapa orang itu atau hal yang sudah dijelaskan. "
+                        "ATURAN AKURASI MEMORI: Pertahankan fakta PERSIS seperti yang tertulis di REFERENSI DATA PENGGUNA; "
+                        "JANGAN mengarang linimasa (seperti 'sejak lama' atau 'beberapa bulan'), "
+                        "JANGAN mengasumsikan perasaan yang tidak dinyatakan pengguna, "
+                        "JANGAN mengklaim masalah sudah selesai jika status masih aktif/belum selesai, "
+                        "dan JANGAN tertukar antara sudut pandang pengguna ('kamu/dirimu') dengan dirimu ('aku')."
                     )
+                # Privacy-safe retrieval diagnostic trace (metadata only)
+                try:
+                    from core.memory_diagnostics import emit_memory_trace_event
+
+                    ep_ids = [
+                        getattr(ep, "episode_id", "")
+                        for ep in getattr(retrieval, "retrieved_episodes", ())
+                    ]
+                    emit_memory_trace_event(
+                        stage="retrieve",
+                        request_id=request_id,
+                        db_path=self._memory_retriever.manager.db_path,
+                        retrieval_query_category=getattr(retrieval, "detected_categories", ()),
+                        retrieved_episode_ids=ep_ids,
+                        episode_context_injected=bool(ep_ids and memory_context_block),
+                    )
+                except Exception:
+                    pass
             except Exception as exc:
                 logger.warning(
                     "Personal memory retrieval skipped safely (%s): %s",
@@ -1448,6 +1755,20 @@ class InferenceEngine:
                 "(jangan tertukar menyebut nama pengguna sebagai namamu)."
             )
 
+        # M5.3.4 Patch: Contextual Response Proportionality & Relevance Check (zero extra LLM)
+        try:
+            from core.conversation_policy import build_response_relevance_guidance
+
+            prop_guidance = build_response_relevance_guidance(
+                conversation_level=strategy.conversation_level.value,
+                response_length=strategy.response_length.value,
+                interaction_style=strategy.interaction_style.value,
+                max_questions=strategy.max_questions,
+            )
+            turn_guidance += f"\n- {prop_guidance}"
+        except Exception:
+            pass
+
         # M5.3.2: Synchronous verifiable commit for explicit story save / forget requests
         # so CASSANDRA ONLY confirms persistence AFTER the SQLite transaction commits.
         if self._memory_retriever is not None:
@@ -1456,11 +1777,13 @@ class InferenceEngine:
                     MemoryExtractor,
                     detect_explicit_story_forget_intent,
                     detect_explicit_story_save_intent,
+                    detect_story_development_intent,
                 )
 
                 is_explicit_save = detect_explicit_story_save_intent(cleaned_message)
+                is_story_dev = detect_story_development_intent(cleaned_message)
                 forget_target = detect_explicit_story_forget_intent(cleaned_message)
-                if is_explicit_save or forget_target is not None:
+                if is_explicit_save or is_story_dev or forget_target is not None:
                     recent_user_msgs = [
                         str(m.get("content", ""))
                         for m in (history or [])
@@ -1472,6 +1795,29 @@ class InferenceEngine:
                         source_request_id=request_id,
                         recent_user_messages=recent_user_msgs,
                     )
+                    try:
+                        from core.memory_diagnostics import emit_memory_trace_event
+
+                        emit_memory_trace_event(
+                            stage="save",
+                            request_id=request_id,
+                            db_path=self._memory_retriever.manager.db_path,
+                            extraction_trigger="sync_explicit_precommit",
+                            explicit_save_detected=is_explicit_save,
+                            preceding_user_messages_recovered=len(recent_user_msgs),
+                            episodic_candidates_created=sync_batch.episodes_saved,
+                            policy_result=(
+                                f"rejected:{sync_batch.explicit_save_reason or 'policy'}"
+                                if sync_batch.write_state == "policy_rejected"
+                                else "allowed"
+                            ),
+                            write_state=sync_batch.write_state,
+                            transaction_committed=sync_batch.explicit_save_committed,
+                            created_episode_id=sync_batch.explicit_save_episode_id,
+                            linked_thread_id=sync_batch.explicit_save_thread_id,
+                        )
+                    except Exception:
+                        pass
                     if is_explicit_save:
                         if sync_batch.explicit_save_committed:
                             turn_guidance += (
@@ -1525,14 +1871,44 @@ class InferenceEngine:
             extra_note = (
                 f"{extra_note}\n{tool_guidance}" if extra_note else tool_guidance
             )
+        # Sync M5.3.6 Working Conversation State & build compact grounded Context Card
+        retrieved_eps_for_turn: Sequence[Any] = ()
+        if self._memory_retriever is not None and strategy.memory_relevance_allowed:
+            try:
+                retrieved_eps_for_turn = getattr(retrieval, "retrieved_episodes", ())
+            except UnboundLocalError:
+                retrieved_eps_for_turn = ()
+        allow_state_card = bool(
+            strategy.memory_relevance_allowed
+            or strategy.user_need.value == "correct_assistant"
+        )
+        conv_context_card, state_ambig_hint = self._sync_conversation_state_card(
+            history=history,
+            cleaned_message=cleaned_message,
+            resolved_people=resolved_people_for_turn,
+            retrieved_episodes=retrieved_eps_for_turn,
+            allow_card=allow_state_card,
+        )
+        if state_ambig_hint and "KLARIFIKASI AMBIGUITAS" not in turn_guidance:
+            turn_guidance += (
+                f"\n- PENTING (KLARIFIKASI AMBIGUITAS): {state_ambig_hint} "
+                "Tanyakan klarifikasi singkat tanpa menebak."
+            )
+
+        effective_mem_tokens = (
+            max(self._max_memory_context_tokens, 500)
+            if (resolved_people_for_turn or (memory_context_block and "CONFIRMED_USER_FACTS:" in memory_context_block))
+            else self._max_memory_context_tokens
+        )
         built = self._prompt_manager.build_prompt(
             user_message=cleaned_message,
             history=history,
             tokenizer=None,
             extra_safety_note=extra_note,
             memory_context=memory_context_block,
-            max_memory_tokens=self._max_memory_context_tokens,
+            max_memory_tokens=effective_mem_tokens,
             conversation_guidance=turn_guidance,
+            conversation_context=conv_context_card or None,
         )
 
         # Enforce critical low-memory guard before calling llama-server
@@ -1594,6 +1970,7 @@ class InferenceEngine:
             enable_thinking=self._enable_thinking,
             cancel_event=cancel_event,
             thinking_disabled=not self._enable_thinking,
+            seed=seed,
         )
 
         tool_rounds = 0
@@ -1613,14 +1990,20 @@ class InferenceEngine:
             else:
                 resp = llama.generate(req)
 
-            cleaned_reply = enforce_question_budget(
-                sanitize_first_meeting_claims(
-                    PromptManager.strip_markdown_markers(
-                        PromptManager.strip_residual_think_tags(resp.content)
+            cleaned_reply = sanitize_assistant_experience_hallucinations(
+                enforce_singular_person_reference(
+                    enforce_question_budget(
+                        sanitize_first_meeting_claims(
+                            PromptManager.strip_markdown_markers(
+                                PromptManager.strip_residual_think_tags(resp.content)
+                            ),
+                            is_first_meeting=strategy.is_first_meeting,
+                        ),
+                        max_questions=strategy.max_questions,
                     ),
-                    is_first_meeting=strategy.is_first_meeting,
-                ),
-                max_questions=strategy.max_questions,
+                    resolved_people=resolved_people_for_turn,
+                    user_message=cleaned_message,
+                )
             )
 
             # Guard against verbatim echo of the immediately preceding assistant turn
@@ -1635,8 +2018,9 @@ class InferenceEngine:
                     tokenizer=None,
                     extra_safety_note=assessment.extra_system_instruction,
                     memory_context=memory_context_block,
-                    max_memory_tokens=self._max_memory_context_tokens,
-                    conversation_guidance=strategy.instruction_block,
+                    max_memory_tokens=effective_mem_tokens,
+                    conversation_guidance=turn_guidance,
+                    conversation_context=conv_context_card or None,
                 )
                 retry_req = BackendGenerateRequest(
                     messages=retry_built.messages,
@@ -1652,14 +2036,20 @@ class InferenceEngine:
                     thinking_disabled=not self._enable_thinking,
                 )
                 retry_resp = llama.generate(retry_req)
-                retry_text = enforce_question_budget(
-                    sanitize_first_meeting_claims(
-                        PromptManager.strip_markdown_markers(
-                            PromptManager.strip_residual_think_tags(retry_resp.content)
+                retry_text = sanitize_assistant_experience_hallucinations(
+                    enforce_singular_person_reference(
+                        enforce_question_budget(
+                            sanitize_first_meeting_claims(
+                                PromptManager.strip_markdown_markers(
+                                    PromptManager.strip_residual_think_tags(retry_resp.content)
+                                ),
+                                is_first_meeting=strategy.is_first_meeting,
+                            ),
+                            max_questions=strategy.max_questions,
                         ),
-                        is_first_meeting=strategy.is_first_meeting,
-                    ),
-                    max_questions=strategy.max_questions,
+                        resolved_people=resolved_people_for_turn,
+                        user_message=cleaned_message,
+                    )
                 )
                 if retry_text:
                     cleaned_reply = retry_text

@@ -1,7 +1,7 @@
 """Polished animated startup screen for CASSANDRA (M5.2).
 
 Displays a warm, minimal dark-mode loading interface while CASSANDRA preloads
-Qwen3.5-2B Q4_K_M, verifies runtime readiness, executes silent warm-up, prepares
+Qwen3.5-4B Q4_K_M, verifies runtime readiness, executes silent warm-up, prepares
 local personal memory, and crafts a dynamic session-opening greeting.
 
 Visual & UX Principles:
@@ -197,7 +197,7 @@ class _IndeterminateShimmerBar(QWidget):
 
 
 class StartupScreen(QWidget):
-    """Animated, responsive startup view shown while CASSANDRA preloads Qwen3.5-2B."""
+    """Animated, responsive startup view shown while CASSANDRA preloads Qwen3.5-4B."""
 
     retry_requested = Signal()
     close_requested = Signal()
@@ -298,7 +298,7 @@ class StartupScreen(QWidget):
         card_layout.addWidget(self._shimmer_bar)
 
         self._hint_lbl = QLabel(
-            "Menyiapkan Qwen3.5-2B lokal di GPU agar percakapan langsung responsif.",
+            "Menyiapkan Qwen3.5-4B lokal di GPU agar percakapan langsung responsif.",
             status_card,
         )
         self._hint_lbl.setObjectName("startupHint")

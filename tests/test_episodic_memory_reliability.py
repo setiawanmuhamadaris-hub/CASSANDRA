@@ -37,6 +37,11 @@ class TestExplicitSaveIntentDetection:
             "Ingat ya, aku pernah mengalami hal seperti ini.",
             "Kita lanjutkan pembahasan ini di sesi berikutnya.",
             "Ini penting buatku, jangan sampai lupa.",
+            "Tolong simpan ya biar nanti kita bisa lanjut bahas lagi.",
+            "Simpan dulu ya ke memori, nanti kita bahas lagi.",
+            "Diingat ya, besok kita lanjut ngobrol lagi soal ini.",
+            "Jangan lupa ya, simpan obrolan ini.",
+            "Save dulu ya cerita tadi.",
         ],
     )
     def test_recognizes_explicit_story_save_phrases(self, utterance: str) -> None:
